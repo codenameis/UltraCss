@@ -219,6 +219,8 @@ pub(crate) fn apply_cascade(
             &mut used_cq_runtime,
         )? {
             inh.custom_env_id = arena.intern_custom_env(&scratch.custom_pairs)?;
+            scratch.pending_cache.clear();
+            scratch.pending_expanded_pool.clear();
         }
         evaluate_property_pass(
             scratch,
@@ -262,6 +264,8 @@ pub(crate) fn apply_cascade(
         &mut used_cq_runtime,
     )? {
         inh.custom_env_id = arena.intern_custom_env(&scratch.custom_pairs)?;
+        scratch.pending_cache.clear();
+        scratch.pending_expanded_pool.clear();
     }
 
     evaluate_property_pass(
@@ -388,6 +392,8 @@ pub(crate) fn apply_cascade(
         &mut used_cq_runtime,
     )? {
         inh.custom_env_id = arena.intern_custom_env(&scratch.custom_pairs)?;
+        scratch.pending_cache.clear();
+        scratch.pending_expanded_pool.clear();
     }
     evaluate_property_pass(
         scratch,

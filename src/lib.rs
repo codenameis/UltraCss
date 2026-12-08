@@ -4,6 +4,7 @@
 pub mod arena;
 pub mod bytecode;
 pub mod calc;
+pub(crate) mod calc_funcs;
 pub mod calc_linear;
 pub mod cascade;
 pub mod color;
@@ -33,7 +34,7 @@ pub use values::{
     GradientSpec, GridTrackItem, RepeatCount, ShadowLayer, StepPosition, TimingFunction,
     TrackSize, TransformOp, parse_bg_images, parse_clip_path, parse_content_list,
     parse_filter_list, parse_gradient, parse_grid_track_list, parse_timing_functions,
-    parse_transform_list,
+    parse_transform_list, serialize_computed_value, serialize_computed_value_with_shadows,
 };
 pub use i18n::{
     FontMetrics, FontMetricsProvider, NoopFontMetrics, WritingModeKey, format_counter,
@@ -43,7 +44,9 @@ pub use invalidation::{
     DomMutation, InvalidationMap, RestyleReport, collect_dirty_closure,
     collect_mutations_closure_with_scratch,
 };
-pub use media::{ColorGamut, MediaActiveMask, MediaEnv, MediaType, PrefersContrast};
+pub use media::{
+    ColorGamut, MediaActiveMask, MediaEnv, MediaType, PointerAccuracy, PrefersContrast,
+};
 pub use parser::{
     CascadeOrigin, FontFaceRule, FontFaceSrc, ImportRule, InvalidationIndex, PropertySyntax,
     RegisteredProperty, ScopeRule, SheetHandle, StyleSheetSet, Stylesheet, SyntaxComponent,

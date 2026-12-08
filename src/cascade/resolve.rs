@@ -448,7 +448,7 @@ impl StyleEngine {
         let bloom = elem.parent_bloom();
         let mut pseudo_pairs = [None; PSEUDO_ELEMENT_SLOTS];
         for (slot_idx, &pe) in PseudoElement::ALL_GENERATED.iter().enumerate() {
-            pseudo_pairs[slot_idx] = self.cascade_pseudo(
+            let (pair, _) = self.cascade_pseudo(
                 elem,
                 bloom,
                 c_state,
@@ -461,6 +461,7 @@ impl StyleEngine {
                 arena,
                 pe,
             )?;
+            pseudo_pairs[slot_idx] = pair;
         }
         Ok((inh_id, non_inh_id, rn_id, pseudo_pairs))
     }
@@ -588,7 +589,7 @@ impl StyleEngine {
             .unwrap_or_else(|| arena.initial_non_inherited());
         let mut pseudo_pairs = [None; PSEUDO_ELEMENT_SLOTS];
         for (slot_idx, &pe) in PseudoElement::ALL_GENERATED.iter().enumerate() {
-            pseudo_pairs[slot_idx] = self.cascade_pseudo(
+            let (pair, pseudo_cq) = self.cascade_pseudo(
                 elem,
                 bloom,
                 c_state,
@@ -601,6 +602,8 @@ impl StyleEngine {
                 arena,
                 pe,
             )?;
+            pseudo_pairs[slot_idx] = pair;
+            uses_cq_units |= pseudo_cq;
         }
         Ok((inh_id, non_inh_id, rn_id, pseudo_pairs, uses_cq_units))
     }

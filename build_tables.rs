@@ -50,6 +50,7 @@ pub enum Grammar {
     DecorationLine = 45,
     ColorPair = 46,
     FontVariantNumeric = 47,
+    Translate = 48,
 }
 
 pub struct PropSpec {
@@ -133,6 +134,10 @@ pub fn build_properties() -> Vec<PropSpec> {
         "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset",
         "outset",
     ];
+    const OUTLINE_STYLES: &[&str] = &[
+        "none", "auto", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset",
+        "outset",
+    ];
     const OVERFLOW_KW: &[&str] = &["visible", "hidden", "clip", "scroll", "auto"];
     const BREAK_KW: &[&str] = &[
         "auto", "avoid", "always", "all", "avoid-page", "page", "left", "right", "recto", "verso",
@@ -190,7 +195,7 @@ pub fn build_properties() -> Vec<PropSpec> {
         kw("border-right-style", false, true, BORDER_STYLES),
         kw("border-bottom-style", false, true, BORDER_STYLES),
         kw("border-left-style", false, true, BORDER_STYLES),
-        kw("outline-style", false, false, BORDER_STYLES),
+        kw("outline-style", false, false, OUTLINE_STYLES),
         kw("text-decoration-style", false, false, &["solid", "double", "dotted", "dashed", "wavy"]),
         kw("text-overflow", false, false, &["clip", "ellipsis"]),
         kw("vertical-align", false, true, &["baseline", "sub", "super", "text-top", "text-bottom", "middle", "top", "bottom"]),
@@ -200,8 +205,6 @@ pub fn build_properties() -> Vec<PropSpec> {
         kw("resize", false, true, &["none", "both", "horizontal", "vertical", "block", "inline"]),
         kw("touch-action", false, false, &["auto", "none", "pan-x", "pan-y", "manipulation"]),
         kw("object-fit", false, false, &["fill", "contain", "cover", "none", "scale-down"]),
-        kw("text-wrap-mode", false, true, &["wrap", "nowrap"]),
-        kw("text-wrap-style", false, true, &["auto", "balance", "pretty", "stable"]),
         kw("overflow-anchor", false, false, AUTO_NONE_KW),
         kw("content-visibility", false, true, &["visible", "auto", "hidden"]),
         kw("mix-blend-mode", false, false, BLEND_KW),
@@ -298,6 +301,8 @@ pub fn build_properties() -> Vec<PropSpec> {
         kw("text-align-last", true, true, &["auto", "start", "end", "left", "right", "center", "justify"]),
         kw("text-transform", true, true, &["none", "capitalize", "uppercase", "lowercase", "full-width", "full-size-kana"]),
         kw("white-space-collapse", true, true, &["collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"]),
+        kw("text-wrap-mode", true, true, &["wrap", "nowrap"]),
+        kw("text-wrap-style", true, true, &["auto", "balance", "pretty", "stable"]),
         kw("word-break", true, true, &["normal", "break-all", "keep-all", "break-word", "auto-phrase"]),
         kw("overflow-wrap", true, true, &["normal", "break-word", "anywhere"]),
         kw("line-break", true, true, &["auto", "loose", "normal", "strict", "anywhere"]),
@@ -381,7 +386,7 @@ pub fn build_properties() -> Vec<PropSpec> {
         cold("transform-origin", BgPos, false, false, "50% 50%", &[], 1),
         cold("perspective", LengthPctNone, false, false, "none", NONE_KW, 1),
         cold("perspective-origin", BgPos, false, false, "50% 50%", &[], 1),
-        cold("translate", TransformList, false, false, "none", NONE_KW, 1),
+        cold("translate", Translate, false, false, "none", NONE_KW, 1),
         cold("rotate", Angle, false, false, "none", NONE_KW, 1),
         cold("scale", NumberList, false, false, "none", NONE_KW, 1),
         cold("offset-path", UrlOrNone, false, false, "none", NONE_KW, 1),
@@ -406,7 +411,7 @@ pub fn build_properties() -> Vec<PropSpec> {
         cold("mask-type", Keyword, false, false, "luminance", &["luminance", "alpha"], 2),
         cold("mask-border-source", UrlOrNone, false, false, "none", NONE_KW, 2),
         cold("mask-border-slice", NumberList, false, false, "0", &[], 2),
-        cold("mask-border-width", LengthPctAuto, false, false, "auto", AUTO_KW, 2),
+        cold("mask-border-width", NumberList, false, false, "auto", AUTO_KW, 2),
         cold("mask-border-outset", Length, false, false, "0", &[], 2),
         cold("mask-border-repeat", Keyword, false, false, "stretch", &["stretch", "repeat", "round", "space"], 2),
         cold("mask-border-mode", Keyword, false, false, "alpha", &["alpha", "luminance"], 2),
@@ -567,6 +572,8 @@ pub fn build_properties() -> Vec<PropSpec> {
         cold("line-fit-edge", Keyword, true, true, "leading", &["leading", "text", "cap", "ex", "ideographic"], 8),
         cold("baseline-source", Keyword, false, true, "auto", &["auto", "first", "last"], 8),
         cold("line-sizing", Keyword, true, true, "legacy", &["legacy", "normal"], 8),
+        cold("-webkit-text-stroke-color", ColorCurrent, true, false, "currentcolor", &["currentcolor"], 8),
+        cold("-webkit-text-stroke-width", LineWidth, true, false, "0px", &["thin", "medium", "thick"], 8),
 
         // === COLD 9: Fonts & OpenType Features ===
         cold("font-family", FontFamily, true, true, "sans-serif", &["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui"], 9),
@@ -628,7 +635,7 @@ pub fn build_properties() -> Vec<PropSpec> {
         cold("border-end-start-radius", CornerRadius, false, false, "0px", &[], 11),
         cold("border-image-source", UrlOrNone, false, false, "none", NONE_KW, 11),
         cold("border-image-slice", NumberList, false, false, "100%", &["fill"], 11),
-        cold("border-image-width", LengthPctAuto, false, false, "1", AUTO_KW, 11),
+        cold("border-image-width", NumberList, false, false, "1", AUTO_KW, 11),
         cold("border-image-outset", Length, false, false, "0", &[], 11),
         cold("border-image-repeat", Keyword, false, false, "stretch", &["stretch", "repeat", "round", "space"], 11),
         cold("border-boundary", Keyword, false, false, "none", &["none", "parent", "display"], 11),

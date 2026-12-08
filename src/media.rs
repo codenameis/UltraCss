@@ -3,6 +3,17 @@ use crate::values::split_number_unit;
 
 const DPI_PER_INCH: f32 = 96.0;
 const CM_PER_INCH: f32 = 2.54;
+const MAX_MEDIA_DEPTH: usize = 32;
+
+/// CSS Media Level 4 `pointer` accuracy capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PointerAccuracy {
+    None = 0,
+    Coarse = 1,
+    #[default]
+    Fine = 2,
+}
 
 /// CSS Media Level 5 `prefers-contrast` user preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -45,7 +56,7 @@ pub struct MediaEnv {
     pub media_type: MediaType,
     pub device_pixel_ratio: f32,
     pub hover_capable: bool,
-    pub pointer_fine: bool,
+    pub pointer: PointerAccuracy,
     pub prefers_contrast: PrefersContrast,
     pub forced_colors: bool,
     pub color_gamut: ColorGamut,
@@ -61,7 +72,7 @@ impl Default for MediaEnv {
             media_type: MediaType::Screen,
             device_pixel_ratio: 1.0,
             hover_capable: true,
-            pointer_fine: true,
+            pointer: PointerAccuracy::Fine,
             prefers_contrast: PrefersContrast::NoPreference,
             forced_colors: false,
             color_gamut: ColorGamut::Srgb,
@@ -221,64 +232,222 @@ pub fn eval_media_query(query: &str, env: &MediaEnv) -> bool {
         .is_some_and(|chunk| eval_single_media_query(chunk, env))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogicOp {
+    And,
+    Or,
+}
+
 fn eval_single_media_query(raw: &str, env: &MediaEnv) -> bool {
     let s = raw.trim();
     if s.is_empty() {
-        return true;
-    }
-    let (first, mut rest) = next_and_term(s);
-    if first.is_empty() {
         return false;
     }
-    let mut negate = false;
-    let media_part_consumed = if let Some(after_not) = strip_leading_kw_ci(first, "not") {
-        negate = true;
-        let t = after_not.trim();
-        if t.starts_with('(') {
-            eval_media_feature(t, env)
-        } else {
-            check_media_type(t, env.media_type)
+    if s.starts_with('(') {
+        return eval_media_condition(s, env, true, 0).unwrap_or(false);
+    }
+    let (negate, after_modifier) = if let Some(after_not) = strip_leading_kw_ci(s, "not") {
+        let trimmed = after_not.trim_start();
+        if trimmed.starts_with('(') {
+            return eval_media_condition(s, env, true, 0).unwrap_or(false);
         }
-    } else if let Some(after_only) = strip_leading_kw_ci(first, "only") {
-        check_media_type(after_only.trim(), env.media_type)
-    } else if !first.starts_with('(') {
-        check_media_type(first, env.media_type)
+        (true, trimmed)
+    } else if let Some(after_only) = strip_leading_kw_ci(s, "only") {
+        (false, after_only.trim_start())
     } else {
-        if !eval_media_feature(first, env) {
-            return negate;
-        }
-        while !rest.is_empty() {
-            let (cond, next) = next_and_term(rest);
-            rest = next;
-            if !cond.is_empty() && !eval_media_feature(cond, env) {
-                return negate;
-            }
-        }
-        return !negate;
+        (false, s)
     };
 
-    if !media_part_consumed {
-        return negate;
+    let (type_tok, rest) = split_media_type_token(after_modifier);
+    if !is_valid_media_type_token(type_tok) {
+        return false;
     }
-    while !rest.is_empty() {
-        let (cond, next) = next_and_term(rest);
-        rest = next;
-        if !cond.is_empty() && !eval_media_feature(cond, env) {
-            return negate;
+    let type_ok = check_media_type(type_tok, env.media_type);
+    let rest_trimmed = rest.trim();
+    if rest_trimmed.is_empty() {
+        return type_ok ^ negate;
+    }
+    let Some(after_and) = strip_leading_kw_ci(rest_trimmed, "and") else {
+        return false;
+    };
+    let Some(cond_ok) = eval_media_condition(after_and, env, false, 0) else {
+        return false;
+    };
+    (type_ok && cond_ok) ^ negate
+}
+
+fn eval_media_condition(raw: &str, env: &MediaEnv, allow_or: bool, depth: usize) -> Option<bool> {
+    if depth >= MAX_MEDIA_DEPTH {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(after_not) = strip_leading_kw_ci(s, "not") {
+        let (group, tail) = split_first_in_parens(after_not.trim_start())?;
+        if !tail.trim().is_empty() {
+            return None;
         }
+        return eval_media_in_parens(group, env, depth + 1).map(|b| !b);
     }
-    !negate
+
+    let (first_group, mut rest) = split_first_in_parens(s)?;
+    let mut acc = eval_media_in_parens(first_group, env, depth + 1)?;
+    let mut active_op: Option<LogicOp> = None;
+
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(acc);
+        }
+        let (op, after_kw) = if let Some(after_and) = strip_leading_kw_ci(rest, "and") {
+            (LogicOp::And, after_and.trim_start())
+        } else {
+            let after_or = strip_leading_kw_ci(rest, "or")?;
+            if !allow_or {
+                return None;
+            }
+            (LogicOp::Or, after_or.trim_start())
+        };
+
+        if let Some(prev) = active_op
+            && prev != op
+        {
+            return None;
+        }
+        active_op = Some(op);
+
+        let (next_group, next_rest) = split_first_in_parens(after_kw)?;
+        let rhs = eval_media_in_parens(next_group, env, depth + 1)?;
+        acc = match op {
+            LogicOp::And => acc && rhs,
+            LogicOp::Or => acc || rhs,
+        };
+        rest = next_rest;
+    }
+}
+
+fn eval_media_in_parens(group: &str, env: &MediaEnv, depth: usize) -> Option<bool> {
+    if depth >= MAX_MEDIA_DEPTH {
+        return None;
+    }
+    let inner = group.get(1..group.len().checked_sub(1)?)?.trim();
+    if inner.is_empty() {
+        return Some(false);
+    }
+    if has_top_level_feature_op(inner) {
+        return Some(eval_media_feature(inner, env));
+    }
+    if inner.starts_with('(') || strip_leading_kw_ci(inner, "not").is_some() {
+        return eval_media_condition(inner, env, true, depth + 1);
+    }
+    Some(eval_media_feature(inner, env))
+}
+
+fn split_first_in_parens(s: &str) -> Option<(&str, &str)> {
+    let t = s.trim_start();
+    let bytes = t.as_bytes();
+    if bytes.first().copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = b,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some((t.get(..=i)?, t.get(i + 1..)?));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += if b >= 0x80 {
+            crate::tokenizer::utf8_char_len(t, i)
+        } else {
+            1
+        };
+    }
+    None
+}
+
+fn has_top_level_feature_op(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = b,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b':' | b'<' | b'>' | b'=' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        i += if b >= 0x80 {
+            crate::tokenizer::utf8_char_len(s, i)
+        } else {
+            1
+        };
+    }
+    false
+}
+
+fn split_media_type_token(s: &str) -> (&str, &str) {
+    let t = s.trim_start();
+    let end = t
+        .bytes()
+        .position(|b| b.is_ascii_whitespace() || b == b'(')
+        .unwrap_or(t.len());
+    (&t[..end], &t[end..])
+}
+
+fn is_valid_media_type_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.eq_ignore_ascii_case("and")
+        && !tok.eq_ignore_ascii_case("or")
+        && !tok.eq_ignore_ascii_case("not")
+        && !tok.eq_ignore_ascii_case("only")
+        && tok
+            .bytes()
+            .all(|b| b >= 0x80 || b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[inline]
 fn strip_leading_kw_ci<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    let trimmed = s.trim();
+    let trimmed = s.trim_start();
     if trimmed.len() <= kw.len() {
         return None;
     }
     let prefix = trimmed.get(..kw.len())?;
     let next = trimmed.as_bytes()[kw.len()];
-    if prefix.eq_ignore_ascii_case(kw) && next.is_ascii_whitespace() {
+    if prefix.eq_ignore_ascii_case(kw) && (next.is_ascii_whitespace() || next == b'(') {
         trimmed.get(kw.len()..)
     } else {
         None
@@ -298,43 +467,6 @@ fn check_media_type(tok: &str, active: MediaType) -> bool {
     }
 }
 
-fn next_and_term(s: &str) -> (&str, &str) {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && i + 4 <= bytes.len() => {
-                let is_and_before =
-                    i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
-                let seg = bytes.get(i..i + 3).unwrap_or(&[]);
-                let after = bytes.get(i + 3).copied().unwrap_or(0);
-                if is_and_before
-                    && seg.eq_ignore_ascii_case(b"and")
-                    && (after.is_ascii_whitespace() || after == b'(')
-                {
-                    let head = s.get(..i).unwrap_or("").trim();
-                    let tail = s.get(i + 3..).unwrap_or("").trim();
-                    if !head.is_empty() {
-                        return (head, tail);
-                    }
-                    return next_and_term(tail);
-                }
-            }
-            _ => {}
-        }
-        i += if b >= 0x80 {
-            crate::tokenizer::utf8_char_len(s, i)
-        } else {
-            1
-        };
-    }
-    (s.trim(), "")
-}
-
 fn eval_media_feature(raw: &str, env: &MediaEnv) -> bool {
     let mut inner = raw.trim();
     if let Some(stripped) = inner.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
@@ -352,7 +484,7 @@ fn eval_media_feature(raw: &str, env: &MediaEnv) -> bool {
     if inner.eq_ignore_ascii_case("hover") {
         env.hover_capable
     } else if inner.eq_ignore_ascii_case("pointer") {
-        env.pointer_fine
+        env.pointer != PointerAccuracy::None
     } else if inner.eq_ignore_ascii_case("prefers-contrast") {
         env.prefers_contrast != PrefersContrast::NoPreference
     } else if inner.eq_ignore_ascii_case("forced-colors") {
@@ -424,11 +556,11 @@ fn eval_colon_feature(feat_raw: &str, val_raw: &str, env: &MediaEnv) -> bool {
         }
     } else if feat.eq_ignore_ascii_case("pointer") {
         if val.eq_ignore_ascii_case("fine") {
-            env.pointer_fine
+            env.pointer == PointerAccuracy::Fine
         } else if val.eq_ignore_ascii_case("coarse") {
-            !env.pointer_fine && env.hover_capable
+            env.pointer == PointerAccuracy::Coarse
         } else if val.eq_ignore_ascii_case("none") {
-            !env.pointer_fine && !env.hover_capable
+            env.pointer == PointerAccuracy::None
         } else {
             false
         }

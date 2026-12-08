@@ -1,9 +1,14 @@
 use super::decls::{scan_decl_or_nested, skip_ws};
 use super::index::StagingBuckets;
-use super::nesting::resolve_nested_selector;
+use super::layers::is_valid_layer_path;
+use super::nesting::{contains_unquoted_ampersand, resolve_nested_selector};
 use super::{ImportRule, ScopeRule, Stylesheet};
-use crate::selector::{AtomTable, CascadeOrigin, Selector, SelectorPool, parse_selector_list_into};
-use crate::tokenizer::{Token, advance_escape, decode_css_escape};
+use crate::selector::{
+    AtomTable, CascadeOrigin, Selector, SelectorPool, parse_relative_selector_list_into,
+    parse_selector_list_into,
+};
+use crate::tokenizer::{Token, advance_escape, decode_css_escape, utf8_char_len};
+use crate::values::split_top_level_comma;
 
 /// Maximum ancestor hops searched when resolving `@scope` roots and donut limits.
 pub(crate) const MAX_SCOPE_ANCESTOR_HOPS: usize = 1024;
@@ -14,13 +19,16 @@ pub(crate) fn parse_import_rule(header: &str) -> Option<ImportRule> {
     if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("@import")) {
         return None;
     }
-    let after = trimmed.get(7..)?.trim_start();
-    if after.is_empty() || trimmed.as_bytes().get(7).is_some_and(|b| !b.is_ascii_whitespace()) {
-        // Handle `@import"foo.css"` vs ident collision cleanly: `@import` followed by quote or `url(` is valid CSS
-        let first = after.as_bytes().first().copied()?;
-        if first != b'"' && first != b'\'' && !after.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
-            return None;
-        }
+    let raw_after = trimmed.get(7..)?;
+    if !matches!(
+        raw_after.as_bytes().first().copied(),
+        Some(b) if b.is_ascii_whitespace() || b == b'"' || b == b'\''
+    ) {
+        return None;
+    }
+    let after = raw_after.trim_start();
+    if after.is_empty() {
+        return None;
     }
 
     let (url, mut rest) = extract_import_url(after)?;
@@ -30,18 +38,32 @@ pub(crate) fn parse_import_rule(header: &str) -> Option<ImportRule> {
     rest = rest.trim_start();
 
     let mut layer: Option<String> = None;
-    if let Some((parsed_layer, next_rest)) = parse_optional_layer(rest) {
+    if starts_with_ci(rest, "layer(") {
+        let (parsed_layer, next_rest) = parse_optional_fn(rest, "layer(")?;
+        if parsed_layer.is_empty() || !is_valid_layer_path(&parsed_layer) {
+            return None;
+        }
         layer = Some(parsed_layer);
         rest = next_rest.trim_start();
+    } else if let Some(after_kw) = strip_ci_word(rest, "layer") {
+        layer = Some(String::new());
+        rest = after_kw.trim_start();
     }
 
     let mut supports: Option<String> = None;
-    if let Some((parsed_sup, next_rest)) = parse_optional_fn(rest, "supports(") {
+    if starts_with_ci(rest, "supports(") {
+        let (parsed_sup, next_rest) = parse_optional_fn(rest, "supports(")?;
+        if parsed_sup.is_empty() {
+            return None;
+        }
         supports = Some(parsed_sup);
         rest = next_rest.trim_start();
     }
 
     let media_trimmed = rest.trim();
+    if !media_trimmed.is_empty() && !is_valid_import_media_tail(media_trimmed) {
+        return None;
+    }
     let media = (!media_trimmed.is_empty()).then(|| media_trimmed.to_owned());
 
     Some(ImportRule {
@@ -79,7 +101,11 @@ pub(crate) fn parse_scope_rule(
         let close = find_matching_paren(rest, 0)?;
         let raw_start = rest.get(1..close)?.trim();
         let effective_start = expand_parent_in_scope(raw_start, parent_selector);
-        let parsed = parse_selector_list_into(&effective_start, atoms, selector_pool);
+        let parsed = if parent_scope.is_some() {
+            parse_relative_selector_list_into(&effective_start, atoms, selector_pool)
+        } else {
+            parse_selector_list_into(&effective_start, atoms, selector_pool)
+        };
         if parsed.is_empty() || !parsed.iter().any(|s| s.valid) {
             return None;
         }
@@ -103,7 +129,7 @@ pub(crate) fn parse_scope_rule(
         let close = find_matching_paren(limit_part, 0)?;
         let raw_end = limit_part.get(1..close)?.trim();
         let effective_end = expand_parent_in_scope(raw_end, parent_selector);
-        let parsed = parse_selector_list_into(&effective_end, atoms, selector_pool);
+        let parsed = parse_relative_selector_list_into(&effective_end, atoms, selector_pool);
         if parsed.is_empty() || !parsed.iter().any(|s| s.valid) {
             return None;
         }
@@ -124,11 +150,25 @@ pub(crate) fn parse_scope_rule(
 }
 
 fn expand_parent_in_scope(raw: &str, parent_selector: &str) -> String {
-    if parent_selector.is_empty() || !raw.contains('&') {
-        raw.to_owned()
-    } else {
-        resolve_nested_selector(parent_selector, raw)
+    if parent_selector.is_empty() || !contains_unquoted_ampersand(raw) {
+        return raw.to_owned();
     }
+    let branches = split_top_level_comma(raw);
+    if branches.is_empty() {
+        return raw.to_owned();
+    }
+    let out: Vec<String> = branches
+        .into_iter()
+        .map(|branch| {
+            let trimmed = branch.trim();
+            if contains_unquoted_ampersand(trimmed) {
+                resolve_nested_selector(parent_selector, trimmed)
+            } else {
+                trimmed.to_owned()
+            }
+        })
+        .collect();
+    out.join(", ")
 }
 
 fn extract_import_url(s: &str) -> Option<(String, &str)> {
@@ -161,19 +201,66 @@ pub(super) fn extract_url_fn(s: &str) -> Option<(String, &str)> {
     None
 }
 
-fn parse_optional_layer(s: &str) -> Option<(String, &str)> {
-    if s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("layer(")) {
-        let close = find_matching_paren(s, 5)?;
-        let name = s.get(6..close)?.trim().to_owned();
-        return Some((name, s.get(close + 1..)?));
+#[inline]
+fn starts_with_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+fn strip_ci_word<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    if !starts_with_ci(s, kw) {
+        return None;
     }
-    if s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("layer")) {
-        let rest = s.get(5..)?;
-        if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
-            return Some((String::new(), rest));
+    let rest = s.get(kw.len()..)?;
+    if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn is_valid_import_media_tail(media: &str) -> bool {
+    let bytes = media.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = advance_escape(media, bytes, i);
+            continue;
         }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += if b >= 0x80 { utf8_char_len(media, i) } else { 1 };
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b',') => {
+                let tail = media.get(i..).unwrap_or("");
+                if starts_with_ci(tail, "layer(")
+                    || starts_with_ci(tail, "supports(")
+                    || strip_ci_word(tail, "layer")
+                        .is_some_and(|r| r.trim_start().is_empty() || r.trim_start().starts_with(','))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += if b >= 0x80 { utf8_char_len(media, i) } else { 1 };
     }
-    None
+    depth == 0 && in_quote.is_none()
 }
 
 pub(super) fn parse_optional_fn<'a>(s: &'a str, prefix: &str) -> Option<(String, &'a str)> {

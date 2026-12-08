@@ -136,13 +136,13 @@ impl<'a> ComputedStyleRef<'a> {
     }
 
     #[inline]
-    pub const fn pseudo_state(self) -> u16 {
-        self.handle.pseudo_state()
+    pub const fn pseudo_state(self) -> u32 {
+        ((self.pseudo_state_hi as u32) << 16) | (self.handle.pseudo_state() as u32)
     }
 
     #[inline]
     pub fn pseudo_state_u32(self) -> u32 {
-        (u32::from(self.pseudo_state_hi) << 16) | u32::from(self.handle.pseudo_state())
+        self.pseudo_state()
     }
 
     #[inline]

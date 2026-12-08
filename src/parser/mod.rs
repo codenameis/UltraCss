@@ -1,7 +1,10 @@
 mod at_rules;
 mod decls;
+mod font_face;
 mod index;
+mod layers;
 mod nesting;
+mod property_eval;
 mod property_rule;
 mod scope_import;
 mod sheet_set;
@@ -12,9 +15,12 @@ use crate::registry::PropertyId;
 use crate::selector::Selector;
 
 pub use crate::invalidation_map::InvalidationIndex;
-pub use crate::media::{MediaActiveMask, MediaEnv, MediaQueryEntry, MediaType, eval_media_query};
+pub use crate::media::{
+    MediaActiveMask, MediaEnv, MediaQueryEntry, MediaType, PointerAccuracy, eval_media_query,
+};
 pub use crate::selector::{CascadeOrigin, UNLAYERED_LAYER};
-pub use at_rules::{eval_supports_condition, parse_font_face_src};
+pub use at_rules::eval_supports_condition;
+pub use font_face::parse_font_face_src;
 pub(crate) use decls::parse_inline_declarations;
 pub use index::CsrIndex;
 pub use property_rule::{

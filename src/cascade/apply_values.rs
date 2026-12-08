@@ -86,7 +86,7 @@ pub(crate) fn apply_custom_var_override(
         if let Some(&(_, _, _, _, prev)) = custom_history
             .iter()
             .rev()
-            .find(|&&(atom, orig, _, _, _)| atom == meta.name_atom && orig != meta.entry.origin)
+            .find(|&&(atom, orig, _, _, _)| atom == meta.name_atom && (orig as u8) < (meta.entry.origin as u8))
         {
             prev
         } else {
@@ -139,7 +139,7 @@ pub(crate) fn is_reverted_for_entry(
         return false;
     };
     match *scope {
-        RevertScope::Origin(orig) => entry.origin == orig,
+        RevertScope::Origin(orig) => (entry.origin as u8) >= (orig as u8),
         RevertScope::Layer {
             origin,
             layer_order,

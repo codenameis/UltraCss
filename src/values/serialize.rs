@@ -29,7 +29,7 @@ pub fn serialize_computed_value<'a>(
 }
 
 /// Serializes any [`ComputedValue`] including arena-interned multi-layer shadow spans.
-pub(crate) fn serialize_computed_value_with_shadows<'a>(
+pub fn serialize_computed_value_with_shadows<'a>(
     desc: &PropertyDescriptor,
     val: ComputedValue,
     text_lookup: impl Fn(u32) -> &'a str,

@@ -5,6 +5,9 @@ mod spaces;
 
 use core::fmt::Write as _;
 
+/// Maximum nested color-function recursion depth (`light-dark`, `color-mix`, relative colors).
+pub const MAX_COLOR_DEPTH: usize = 32;
+
 const INV_U8_MAX: f32 = 1.0 / 255.0;
 
 /// Packed RGBA8 color (`0xRRGGBBAA` in big-endian byte layout or `(r << 24) | (g << 16) | (b << 8) | a`).
@@ -118,7 +121,7 @@ pub fn uses_deferred_color(raw: &str) -> bool {
 
 /// Parses any CSS Color 4/5 expression, preserving `CssColor::CurrentColor` when standalone.
 pub fn parse_css_color(raw: &str) -> Option<CssColor> {
-    parse::parse_css_color_inner(raw, ColorEvalContext::default())
+    parse::parse_css_color_inner(raw, ColorEvalContext::default(), 0)
 }
 
 /// Parses any CSS Color 4/5 expression and resolves `currentcolor` (including inside `color-mix()`).
@@ -129,15 +132,29 @@ pub fn parse_css_color_with_current(raw: &str, current_color: Rgba8) -> Option<C
             current_color: Some(current_color),
             is_dark: false,
         },
+        0,
     )
 }
 
 /// Parses any CSS Color 4/5 expression using full [`ColorEvalContext`] (`currentcolor` + dark-mode bit).
 pub fn parse_css_color_with_ctx(raw: &str, ctx: ColorEvalContext) -> Option<CssColor> {
-    parse::parse_css_color_inner(raw, ctx)
+    parse::parse_css_color_inner(raw, ctx, 0)
 }
 
 pub(super) use crate::tokenizer::split_once_top_level as split_once_top;
+
+pub(super) fn split_color_slash(s: &str) -> Option<(&str, Option<&str>)> {
+    match split_once_top(s, '/') {
+        None => Some((s, None)),
+        Some((l, r)) => {
+            let rt = r.trim();
+            if rt.is_empty() || split_once_top(rt, '/').is_some() {
+                return None;
+            }
+            Some((l, Some(rt)))
+        }
+    }
+}
 
 pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -155,7 +172,7 @@ pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
         }
     }
     let tail = s[start..].trim();
-    if !tail.is_empty() {
+    if start > 0 || !tail.is_empty() {
         out.push(tail);
     }
     out

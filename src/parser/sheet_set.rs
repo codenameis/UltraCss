@@ -9,7 +9,7 @@ use super::Stylesheet;
 /// Removed handles are never reused; passing a stale handle to [`StyleSheetSet::replace`] or
 /// [`StyleSheetSet::remove`] safely returns `false`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SheetHandle(u32);
+pub struct SheetHandle(u64);
 
 #[derive(Clone, Debug)]
 struct SheetEntry {
@@ -23,7 +23,7 @@ struct SheetEntry {
 #[derive(Clone, Debug, Default)]
 pub struct StyleSheetSet {
     entries: Vec<SheetEntry>,
-    next_handle: u32,
+    next_handle: u64,
     compiled: Stylesheet,
     dirty: bool,
 }
@@ -42,7 +42,7 @@ impl StyleSheetSet {
     /// Appends a CSS sheet tagged with an explicit [`CascadeOrigin`] and returns its [`SheetHandle`].
     pub fn add_with_origin(&mut self, css: &str, origin: CascadeOrigin) -> SheetHandle {
         let id = self.next_handle;
-        self.next_handle = id.wrapping_add(1);
+        self.next_handle = id.saturating_add(1);
         let handle = SheetHandle(id);
         self.entries.push(SheetEntry {
             handle,
@@ -108,7 +108,8 @@ impl StyleSheetSet {
     }
 
     fn rebuild(&mut self) {
-        let mut next = Stylesheet::new();
+        let atoms = core::mem::take(&mut self.compiled.atoms);
+        let mut next = Stylesheet::new_with_atoms(atoms);
         let mut tok_buf = Vec::with_capacity(32);
         let mut staging = StagingBuckets::default();
         for entry in &self.entries {

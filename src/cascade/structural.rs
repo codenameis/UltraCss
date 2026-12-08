@@ -4,7 +4,9 @@ use crate::error::CssError;
 use crate::i18n::FontMetricsProvider;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
 use crate::media::{MediaActiveMask, MediaEnv};
-use crate::parser::{HEADER_NONE_IDX, RULE_FLAG_HAS_IMPORTANT, Stylesheet};
+use crate::parser::{
+    HEADER_NONE_IDX, RULE_FLAG_HAS_IMPORTANT, RULE_FLAG_USES_CQ_UNITS, Stylesheet,
+};
 use crate::selector::{AncestorBloom, ElementView, PSEUDO_ELEMENT_SLOTS, PseudoElement};
 
 use super::ancestor_chain::{AncestorChainTable, UNSHARED_CHAIN_ID};
@@ -338,13 +340,13 @@ impl StyleEngine {
         metrics: &dyn FontMetricsProvider,
         arena: &mut StyleArena,
         pe: PseudoElement,
-    ) -> Result<Option<(u32, u32)>, CssError> {
+    ) -> Result<(Option<(u32, u32)>, bool), CssError> {
         if !sheet.has_pseudo_rules(pe) {
-            return Ok(None);
+            return Ok((None, false));
         }
         self.collect_pseudo_candidates(elem, sheet, pe);
         if self.scratch.pseudo_indices.is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
         self.scratch.ordered_rules.clear();
         self.scratch.clear_inline();
@@ -354,6 +356,7 @@ impl StyleEngine {
         let pseudo_raw = elem.pseudo_state().0;
         let elem_pseudo_lo = (pseudo_raw & 0xFFFF) as u16;
         let elem_pseudo_hi = (pseudo_raw >> 16) as u16;
+        let mut pseudo_uses_cq = false;
         for i in 0..len {
             let Some(&rule_idx) = self.scratch.pseudo_indices.get(i) else {
                 continue;
@@ -390,6 +393,7 @@ impl StyleEngine {
             if let Some(scope_prox) =
                 evaluate_rule_scope_and_match(rule.scope_idx, &rule.selector, elem, bloom, sheet)
             {
+                pseudo_uses_cq |= (rule.flags & RULE_FLAG_USES_CQ_UNITS) != 0;
                 self.scratch.ordered_rules.push(CascadeRuleEntry {
                     key: rule.cascade_normal_key,
                     rule_idx,
@@ -413,11 +417,11 @@ impl StyleEngine {
             }
         }
         if self.scratch.ordered_rules.is_empty() {
-            return Ok(None);
+            return Ok((None, false));
         }
         sort_ordered_rules(&mut self.scratch.ordered_rules);
 
-        let (pi, pni, _) = apply_cascade(
+        let (pi, pni, cq_rt) = apply_cascade(
             &mut self.scratch,
             &mut self.diagnostics,
             elem_inh,
@@ -432,12 +436,13 @@ impl StyleEngine {
             metrics,
             arena,
         )?;
+        pseudo_uses_cq |= cq_rt;
         let active = match pe {
             PseudoElement::Before | PseudoElement::After => is_content_active(arena, pni),
             PseudoElement::Placeholder | PseudoElement::Selection | PseudoElement::Backdrop => true,
             PseudoElement::None => false,
         };
-        Ok(active.then_some((pi, pni)))
+        Ok((active.then_some((pi, pni)), pseudo_uses_cq))
     }
 
     pub(super) fn collect_candidates<'a, E: ElementView<'a>>(

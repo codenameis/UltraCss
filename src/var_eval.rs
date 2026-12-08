@@ -8,6 +8,10 @@ use crate::tokenizer::advance_escape;
 
 /// Maximum nested `var()` substitution depth before treating evaluation as cyclic.
 pub const MAX_VAR_DEPTH: usize = 32;
+/// Maximum expanded byte length produced by nested `var()` substitution.
+pub const MAX_VAR_OUTPUT_BYTES: usize = 64 * 1024;
+/// Maximum total `var()` substitutions within a single property value evaluation.
+pub const MAX_VAR_SUBSTITUTIONS: usize = 1024;
 
 /// High-bit tag distinguishing inline custom property names interned into [`StyleArena`].
 pub(crate) const INLINE_CUSTOM_NAME_BIT: u32 = 0x8000_0000;
@@ -19,6 +23,58 @@ const REGISTERED_STACK_BIT: u32 = 0x2000_0000;
 pub(crate) enum VarResolveOutcome {
     Resolved,
     InvalidAtComputedValueTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VarStep {
+    Resolved,
+    Invalid,
+    CycleRoot(u32),
+}
+
+struct VarBudget {
+    substitutions: usize,
+    cycle_name: Option<String>,
+}
+
+fn is_valid_custom_prop_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !name.starts_with("--") || bytes.len() <= 2 {
+        return false;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return false;
+            }
+            i = advance_escape(name, bytes, i);
+        } else if is_css_ident_byte(b) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn push_str_bounded(out: &mut String, s: &str) -> Result<(), CssError> {
+    if out.len().saturating_add(s.len()) > MAX_VAR_OUTPUT_BYTES {
+        return Err(CssError::VarCycle("var() output size limit exceeded".to_owned()));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+#[inline]
+fn push_char_bounded(out: &mut String, ch: char) -> Result<(), CssError> {
+    if out.len().saturating_add(ch.len_utf8()) > MAX_VAR_OUTPUT_BYTES {
+        return Err(CssError::VarCycle("var() output size limit exceeded".to_owned()));
+    }
+    out.push(ch);
+    Ok(())
 }
 
 /// Expands CSS `var(--name[, fallback])` calls with exact cycle detection and quote safety.
@@ -35,6 +91,51 @@ pub(crate) fn resolve_var_into(
     active_stack: &mut Vec<u32>,
     depth: usize,
 ) -> Result<VarResolveOutcome, CssError> {
+    let mut budget = VarBudget {
+        substitutions: 0,
+        cycle_name: None,
+    };
+    match resolve_var_step(
+        expr,
+        custom_pairs,
+        inline_named_customs,
+        atoms,
+        registered_props,
+        media_mask,
+        arena,
+        out,
+        active_stack,
+        &mut budget,
+        depth,
+    )? {
+        VarStep::Resolved => Ok(VarResolveOutcome::Resolved),
+        VarStep::CycleRoot(_) => Err(CssError::VarCycle(
+            budget.cycle_name.unwrap_or_else(|| expr.trim().to_owned()),
+        )),
+        VarStep::Invalid => {
+            if let Some(name) = budget.cycle_name {
+                Err(CssError::VarCycle(name))
+            } else {
+                Ok(VarResolveOutcome::InvalidAtComputedValueTime)
+            }
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resolve_var_step(
+    expr: &str,
+    custom_pairs: &[CustomVarPair],
+    inline_named_customs: &[(String, String)],
+    atoms: &AtomTable,
+    registered_props: &[RegisteredProperty],
+    media_mask: Option<&MediaActiveMask>,
+    arena: &StyleArena,
+    out: &mut String,
+    active_stack: &mut Vec<u32>,
+    budget: &mut VarBudget,
+    depth: usize,
+) -> Result<VarStep, CssError> {
     if depth >= MAX_VAR_DEPTH {
         return Err(CssError::VarCycle(expr.trim().to_owned()));
     }
@@ -47,7 +148,7 @@ pub(crate) fn resolve_var_into(
         if b == b'\\' {
             let next = advance_escape(expr, bytes, i);
             if let Some(s) = expr.get(i..next) {
-                out.push_str(s);
+                push_str_bounded(out, s)?;
             }
             i = next;
             continue;
@@ -57,13 +158,13 @@ pub(crate) fn resolve_var_into(
                 in_quote = None;
             }
             let ch = expr.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
-            out.push(ch);
+            push_char_bounded(out, ch)?;
             i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
             in_quote = Some(b);
-            out.push(char::from(b));
+            push_char_bounded(out, char::from(b))?;
             i += 1;
             continue;
         }
@@ -76,9 +177,16 @@ pub(crate) fn resolve_var_into(
             && bytes[i + 3] == b'('
             && let Some(end) = find_paren_end(expr, bytes, i + 3)
         {
+            budget.substitutions += 1;
+            if budget.substitutions > MAX_VAR_SUBSTITUTIONS {
+                return Err(CssError::VarCycle("var() substitution limit exceeded".to_owned()));
+            }
             let inner = expr.get(i + 4..end).unwrap_or("");
             let (raw_name, fallback) = split_var_args(inner);
             let var_name = raw_name.trim();
+            if !is_valid_custom_prop_name(var_name) {
+                return Ok(VarStep::Invalid);
+            }
 
             let mut need_fallback = true;
             if let Some((stack_id, val_str)) = lookup_custom_var(
@@ -91,11 +199,14 @@ pub(crate) fn resolve_var_into(
                 arena,
             ) {
                 if active_stack.contains(&stack_id) {
-                    return Err(CssError::VarCycle(var_name.to_owned()));
+                    if budget.cycle_name.is_none() {
+                        budget.cycle_name = Some(var_name.to_owned());
+                    }
+                    return Ok(VarStep::CycleRoot(stack_id));
                 }
                 let saved_len = out.len();
                 active_stack.push(stack_id);
-                let res = resolve_var_into(
+                let step = resolve_var_step(
                     val_str,
                     custom_pairs,
                     inline_named_customs,
@@ -105,18 +216,28 @@ pub(crate) fn resolve_var_into(
                     arena,
                     out,
                     active_stack,
+                    budget,
                     depth + 1,
                 );
                 active_stack.pop();
-                if res? == VarResolveOutcome::Resolved {
-                    need_fallback = false;
-                } else {
-                    out.truncate(saved_len);
+                match step? {
+                    VarStep::Resolved => {
+                        need_fallback = false;
+                    }
+                    VarStep::Invalid => {
+                        out.truncate(saved_len);
+                    }
+                    VarStep::CycleRoot(root_id) => {
+                        out.truncate(saved_len);
+                        if active_stack.contains(&root_id) {
+                            return Ok(VarStep::CycleRoot(root_id));
+                        }
+                    }
                 }
             }
             if need_fallback {
                 if let Some(fb) = fallback {
-                    let res = resolve_var_into(
+                    match resolve_var_step(
                         fb.trim(),
                         custom_pairs,
                         inline_named_customs,
@@ -126,23 +247,25 @@ pub(crate) fn resolve_var_into(
                         arena,
                         out,
                         active_stack,
+                        budget,
                         depth + 1,
-                    )?;
-                    if res == VarResolveOutcome::InvalidAtComputedValueTime {
-                        return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
+                    )? {
+                        VarStep::Resolved => {}
+                        VarStep::Invalid => return Ok(VarStep::Invalid),
+                        VarStep::CycleRoot(root_id) => return Ok(VarStep::CycleRoot(root_id)),
                     }
                 } else {
-                    return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
+                    return Ok(VarStep::Invalid);
                 }
             }
             i = end + 1;
             continue;
         }
         let ch = expr.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
-        out.push(ch);
+        push_char_bounded(out, ch)?;
         i += ch.len_utf8();
     }
-    Ok(VarResolveOutcome::Resolved)
+    Ok(VarStep::Resolved)
 }
 
 fn lookup_custom_var<'a>(

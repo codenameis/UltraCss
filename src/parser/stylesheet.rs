@@ -8,6 +8,7 @@ use super::index::{
     CsrQueryKey, PseudoRuleIndex, StagingBuckets, collect_from_csr_group, finalize_group,
     finalize_pseudo_buckets,
 };
+use super::layers::LayerTree;
 use super::nesting::resolve_nested_selector;
 use super::{
     ContainerRule, CsrIndex, CssRule, CustomDecl, FontFaceRule, ImportRule, KeyframesRule,
@@ -20,7 +21,7 @@ use crate::media::{MediaActiveMask, MediaEnv, MediaQueryEntry, eval_media_query}
 use crate::registry::{PropertyId, props};
 use crate::selector::{
     AtomTable, CascadeOrigin, PSEUDO_ELEMENT_SLOTS, PseudoElement, UNLAYERED_LAYER,
-    parse_selector_list_into,
+    pack_cascade_key_with_origin, parse_relative_selector_list_into, parse_selector_list_into,
 };
 use crate::tokenizer::Token;
 use crate::values::{compile_declaration, parse_font_family_list};
@@ -48,7 +49,8 @@ pub struct Stylesheet {
     pub(crate) scope_rules: Vec<ScopeRule>,
     pub(crate) scoped_rule_indices: Vec<u32>,
     pub(crate) container_rules: Vec<ContainerRule>,
-    pub(crate) layers: Vec<String>,
+    pub(super) layer_trees: [LayerTree; 3],
+    pub(super) rule_layer_nodes: Vec<u16>,
     pub(crate) sheet_id: u64,
     pub(crate) container_gen: u64,
     pub(crate) by_id: CsrIndex,
@@ -77,8 +79,12 @@ static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Stylesheet {
     pub fn new() -> Self {
+        Self::new_with_atoms(AtomTable::new())
+    }
+
+    pub(super) fn new_with_atoms(atoms: AtomTable) -> Self {
         Self {
-            atoms: AtomTable::new(),
+            atoms,
             selector_pool: crate::selector::SelectorPool::new(),
             pool: DeclarationPool::new(),
             rules: Vec::new(),
@@ -97,7 +103,8 @@ impl Stylesheet {
             scope_rules: Vec::new(),
             scoped_rule_indices: Vec::new(),
             container_rules: Vec::new(),
-            layers: Vec::new(),
+            layer_trees: Default::default(),
+            rule_layer_nodes: Vec::new(),
             sheet_id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
             container_gen: 0,
             by_id: CsrIndex::default(),
@@ -166,7 +173,7 @@ impl Stylesheet {
             0,
             bytes.len(),
             origin,
-            UNLAYERED_LAYER,
+            0,
             None,
             None,
             None,
@@ -395,6 +402,30 @@ impl Stylesheet {
     }
 
     pub(super) fn finalize_staging(&mut self, staging: &mut StagingBuckets) {
+        let pmaps = [
+            self.layer_trees[CascadeOrigin::UserAgent as usize].priority_map(),
+            self.layer_trees[CascadeOrigin::User as usize].priority_map(),
+            self.layer_trees[CascadeOrigin::Author as usize].priority_map(),
+        ];
+        for (rule, &node_id) in self.rules.iter_mut().zip(self.rule_layer_nodes.iter()) {
+            let pmap = &pmaps[rule.origin as usize];
+            let layer_order = pmap.get(node_id as usize).copied().unwrap_or(UNLAYERED_LAYER);
+            rule.layer_order = layer_order;
+            rule.cascade_normal_key = pack_cascade_key_with_origin(
+                false,
+                rule.origin,
+                layer_order,
+                rule.selector.specificity,
+                rule.source_order,
+            );
+            rule.cascade_imp_key = pack_cascade_key_with_origin(
+                true,
+                rule.origin,
+                layer_order,
+                rule.selector.specificity,
+                rule.source_order,
+            );
+        }
         if self.invalidation.descendant_lang {
             let _ = self.atoms.intern_lower("lang");
         }
@@ -420,19 +451,6 @@ impl Stylesheet {
             &mut self.struct_universal,
         );
         self.container_gen = self.container_gen.wrapping_add(1);
-    }
-
-    pub(super) fn intern_layer(&mut self, name: &str) -> u16 {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return UNLAYERED_LAYER;
-        }
-        if let Some(pos) = self.layers.iter().position(|l| l == trimmed) {
-            return (pos as u16).min(UNLAYERED_LAYER - 1);
-        }
-        let idx = (self.layers.len() as u16).min(UNLAYERED_LAYER - 1);
-        self.layers.push(trimmed.to_owned());
-        idx
     }
 
     pub(super) fn intern_media_with_parent(&mut self, query: &str, parent: Option<u16>) -> u16 {
@@ -476,6 +494,7 @@ impl Stylesheet {
             });
             return;
         }
+        let mut allow_import = depth == 0 && parent_selector.is_empty();
         while pos < end {
             pos = skip_ws(bytes, pos, end);
             if pos >= end {
@@ -498,6 +517,7 @@ impl Stylesheet {
                     scope_idx,
                     parent_selector,
                     depth,
+                    &mut allow_import,
                     tok_buf,
                     staging,
                 );
@@ -507,6 +527,7 @@ impl Stylesheet {
             let (delim, next_pos) = scan_prelude_end(src, bytes, pos, end);
             match delim {
                 Some(b'{') => {
+                    allow_import = false;
                     let prelude = src.get(pos..next_pos).unwrap_or("").trim();
                     let body_start = next_pos + 1;
                     let body_end =
@@ -583,8 +604,11 @@ impl Stylesheet {
             resolve_nested_selector(parent_selector, prelude)
         };
 
-        let selectors =
-            parse_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool);
+        let selectors = if scope_idx.is_some() && parent_selector.is_empty() {
+            parse_relative_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool)
+        } else {
+            parse_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool)
+        };
         let has_valid_selector = selectors.iter().any(|s| s.valid);
         let mut word_start = self.pool.words.len();
         let mut custom_start = self.custom_decls.len();
@@ -612,6 +636,7 @@ impl Stylesheet {
                     scope_idx,
                     staging,
                 );
+                let mut nested_allow_import = false;
                 p = self.parse_at_rule(
                     src,
                     bytes,
@@ -624,6 +649,7 @@ impl Stylesheet {
                     scope_idx,
                     &effective_sel,
                     depth + 1,
+                    &mut nested_allow_import,
                     tok_buf,
                     staging,
                 );

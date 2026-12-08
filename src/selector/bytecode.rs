@@ -178,6 +178,7 @@ pub(crate) enum OpTag {
     Not = 26,
     Scope = 27,
     Unsupported = 28,
+    HostFn = 29,
 }
 
 impl OpTag {
@@ -212,6 +213,7 @@ impl OpTag {
             25 => Self::Where,
             26 => Self::Not,
             27 => Self::Scope,
+            29 => Self::HostFn,
             _ => Self::Unsupported,
         }
     }
@@ -220,7 +222,15 @@ impl OpTag {
     pub(crate) const fn word_len(self) -> usize {
         match self {
             Self::Attr | Self::NthChild | Self::NthOfType => 3,
-            Self::Tag | Self::Id | Self::Class | Self::Lang | Self::Has | Self::Is | Self::Where | Self::Not => 2,
+            Self::Tag
+            | Self::Id
+            | Self::Class
+            | Self::Lang
+            | Self::Has
+            | Self::Is
+            | Self::Where
+            | Self::Not
+            | Self::HostFn => 2,
             _ => 1,
         }
     }
@@ -257,6 +267,7 @@ pub enum SimpleOp<'a> {
     AnyLink,
     Visited,
     Host,
+    HostFn(&'a [Selector]),
     Has(&'a [Selector]),
     Is(&'a [Selector]),
     Where(&'a [Selector]),
@@ -416,6 +427,7 @@ impl SelectorPool {
             OpTag::AnyLink => SimpleOp::AnyLink,
             OpTag::Visited => SimpleOp::Visited,
             OpTag::Host => SimpleOp::Host,
+            OpTag::HostFn => SimpleOp::HostFn(self.sub_list(words[pos + 1])),
             OpTag::Has => SimpleOp::Has(self.sub_list(words[pos + 1])),
             OpTag::Is => SimpleOp::Is(self.sub_list(words[pos + 1])),
             OpTag::Where => SimpleOp::Where(self.sub_list(words[pos + 1])),

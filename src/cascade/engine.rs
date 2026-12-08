@@ -364,26 +364,9 @@ impl StyleEngine {
 
         self.scratch.dirty_seed_scratch.clear();
         for &cid in changed_containers {
-            if let Some((c_elem, _)) = get_elem(cid) {
-                let mut child = c_elem.first_child();
-                while let Some(ch) = child {
-                    self.scratch.dirty_seed_scratch.push(ch.node_id() as usize);
-                    child = ch.next_sibling();
-                }
-            }
+            push_direct_children_into(cid, &get_elem, &mut self.scratch.dirty_seed_scratch);
         }
-        let mut idx = 0usize;
-        while idx < self.scratch.dirty_seed_scratch.len() {
-            let nid = self.scratch.dirty_seed_scratch[idx];
-            idx += 1;
-            if let Some((el, _)) = get_elem(nid) {
-                let mut child = el.first_child();
-                while let Some(ch) = child {
-                    self.scratch.dirty_seed_scratch.push(ch.node_id() as usize);
-                    child = ch.next_sibling();
-                }
-            }
-        }
+        expand_descendants_bfs(&get_elem, &mut self.scratch.dirty_seed_scratch);
 
         let mut pass = 0usize;
         while !self.scratch.dirty_seed_scratch.is_empty() && pass < MAX_CONTAINER_PASSES {
@@ -410,16 +393,15 @@ impl StyleEngine {
             }
             self.scratch.dirty_seed_scratch.clear();
             for rn in &buf.nodes {
-                if (rn.damage & DAMAGE_CONTAINER) != 0
-                    && let Some((c_elem, _)) = get_elem(rn.node_id)
-                {
-                    let mut ch = c_elem.first_child();
-                    while let Some(c) = ch {
-                        self.scratch.dirty_seed_scratch.push(c.node_id() as usize);
-                        ch = c.next_sibling();
-                    }
+                if (rn.damage & DAMAGE_CONTAINER) != 0 {
+                    push_direct_children_into(
+                        rn.node_id,
+                        &get_elem,
+                        &mut self.scratch.dirty_seed_scratch,
+                    );
                 }
             }
+            expand_descendants_bfs(&get_elem, &mut self.scratch.dirty_seed_scratch);
         }
         Ok(total_summary)
     }
@@ -473,6 +455,32 @@ impl StyleEngine {
         let mut buf = RestyleBuffer::default();
         self.restyle_containers_into(changed_containers, get_elem, sheet, env, arena, &mut buf)?;
         Ok(buffer_to_report(&buf))
+    }
+}
+
+fn push_direct_children_into<'a, E: ElementView<'a>, F: Fn(usize) -> Option<(E, Option<usize>)>>(
+    parent_id: usize,
+    get_elem: &F,
+    out: &mut Vec<usize>,
+) {
+    if let Some((el, _)) = get_elem(parent_id) {
+        let mut child = el.first_child();
+        while let Some(ch) = child {
+            out.push(ch.node_id() as usize);
+            child = ch.next_sibling();
+        }
+    }
+}
+
+fn expand_descendants_bfs<'a, E: ElementView<'a>, F: Fn(usize) -> Option<(E, Option<usize>)>>(
+    get_elem: &F,
+    queue: &mut Vec<usize>,
+) {
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        let nid = queue[idx];
+        idx += 1;
+        push_direct_children_into(nid, get_elem, queue);
     }
 }
 

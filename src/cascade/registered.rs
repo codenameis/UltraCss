@@ -192,45 +192,115 @@ fn resolve_registered_impl(
     if sheet.registered_properties.is_empty() {
         return Ok(false);
     }
-    let mut changed = false;
-    for process_var_exprs in [false, true] {
-        for (idx, reg) in sheet.registered_properties.iter().enumerate() {
-            if !is_effective_active_reg(&sheet.registered_properties, idx, sheet, env) {
-                continue;
-            }
-            let was_overridden = scratch
-                .custom_history
-                .iter()
-                .any(|&(atom, _, _, _, _)| atom == reg.name_atom);
-            if !was_overridden {
-                continue;
-            }
-            let Some(pair_pos) = scratch
-                .custom_pairs
-                .iter()
-                .position(|p| p.name_atom == reg.name_atom)
-            else {
-                continue;
-            };
-            let orig_tid = scratch.custom_pairs[pair_pos].text_id;
-            let raw_orig = arena.get_string(orig_tid);
-            if skip_light_dark && uses_light_dark(raw_orig) {
-                continue;
-            }
-            let has_var = contains_var_call(raw_orig);
-            if has_var != process_var_exprs {
-                continue;
-            }
-            if contains_cq_unit_token(raw_orig) {
-                *used_cq_runtime = true;
-            }
+    scratch.reg_snapshot.clear();
+    scratch.reg_snapshot.extend_from_slice(&scratch.custom_pairs);
+    scratch.reg_worklist.clear();
 
-            scratch.var_buf_a.clear();
-            scratch.var_stack.clear();
-            scratch.var_stack.push(reg.name_atom);
+    for (idx, reg) in sheet.registered_properties.iter().enumerate() {
+        if !is_effective_active_reg(&sheet.registered_properties, idx, sheet, env) {
+            continue;
+        }
+        let was_overridden = scratch
+            .custom_history
+            .iter()
+            .any(|&(atom, _, _, _, _)| atom == reg.name_atom);
+        if !was_overridden {
+            continue;
+        }
+        let Some(pair) = scratch
+            .reg_snapshot
+            .iter()
+            .find(|p| p.name_atom == reg.name_atom)
+        else {
+            continue;
+        };
+        let raw_orig = arena.get_string(pair.text_id);
+        if skip_light_dark && uses_light_dark(raw_orig) {
+            continue;
+        }
+        if contains_cq_unit_token(raw_orig) {
+            *used_cq_runtime = true;
+        }
+        scratch.reg_worklist.push((idx, pair.text_id, false));
+    }
+    if scratch.reg_worklist.is_empty() {
+        return Ok(false);
+    }
+
+    // Phase A: detect cycles against the immutable pre-mutation snapshot.
+    for w_idx in 0..scratch.reg_worklist.len() {
+        let (reg_idx, orig_tid, _) = scratch.reg_worklist[w_idx];
+        let reg = &sheet.registered_properties[reg_idx];
+        let raw_orig = arena.get_string(orig_tid);
+        if !contains_var_call(raw_orig) {
+            continue;
+        }
+        scratch.var_buf_a.clear();
+        scratch.var_stack.clear();
+        scratch.var_stack.push(reg.name_atom);
+        let outcome = {
+            let raw = arena.get_string(orig_tid);
+            resolve_var_into(
+                raw,
+                &scratch.reg_snapshot,
+                &[],
+                &sheet.atoms,
+                &sheet.registered_properties,
+                Some(media_mask),
+                arena,
+                &mut scratch.var_buf_a,
+                &mut scratch.var_stack,
+                0,
+            )
+        };
+        scratch.var_stack.clear();
+        if let Err(err) = outcome {
+            let is_self_cycle = matches!(err, CssError::VarCycle(ref n) if n == &reg.name)
+                || !matches!(err, CssError::VarCycle(_));
+            if is_self_cycle {
+                diagnostics.push(err);
+                scratch.reg_worklist[w_idx].2 = true;
+            }
+        }
+    }
+
+    // Phase B: revert all cyclic entries to their own fallbacks before resolving dependents.
+    for w_idx in 0..scratch.reg_worklist.len() {
+        let (reg_idx, _, is_cyclic) = scratch.reg_worklist[w_idx];
+        if !is_cyclic {
+            continue;
+        }
+        let reg = &sheet.registered_properties[reg_idx];
+        revert_registered_to_fallback(
+            &mut scratch.custom_pairs,
+            parent_env_id,
+            reg,
+            parent_calc_ctx,
+            early_color_ctx,
+            arena,
+            used_cq_runtime,
+        )?;
+    }
+
+    // Phase C: bounded fixed-point pass for non-cyclic entries (resolving forward dependencies).
+    let max_passes = scratch.reg_worklist.len().max(1);
+    for pass in 0..max_passes {
+        let mut pass_changed = false;
+        scratch.reg_deferred_flags.clear();
+        for w_idx in 0..scratch.reg_worklist.len() {
+            let (reg_idx, orig_tid, is_cyclic) = scratch.reg_worklist[w_idx];
+            if is_cyclic {
+                continue;
+            }
+            let reg = &sheet.registered_properties[reg_idx];
+            let prev_tid = pair_text_id(&scratch.custom_pairs, reg.name_atom);
+
             let outcome = {
+                scratch.var_buf_a.clear();
+                scratch.var_stack.clear();
+                scratch.var_stack.push(reg.name_atom);
                 let raw = arena.get_string(orig_tid);
-                resolve_var_into(
+                let res = resolve_var_into(
                     raw,
                     &scratch.custom_pairs,
                     &[],
@@ -241,13 +311,16 @@ fn resolve_registered_impl(
                     &mut scratch.var_buf_a,
                     &mut scratch.var_stack,
                     0,
-                )
+                );
+                scratch.var_stack.clear();
+                res
             };
-            scratch.var_stack.clear();
 
             match outcome {
                 Err(err) => {
-                    diagnostics.push(err);
+                    if pass == 0 {
+                        diagnostics.push(err);
+                    }
                     revert_registered_to_fallback(
                         &mut scratch.custom_pairs,
                         parent_env_id,
@@ -257,7 +330,6 @@ fn resolve_registered_impl(
                         arena,
                         used_cq_runtime,
                     )?;
-                    changed = true;
                 }
                 Ok(VarResolveOutcome::InvalidAtComputedValueTime) => {
                     revert_registered_to_fallback(
@@ -269,7 +341,6 @@ fn resolve_registered_impl(
                         arena,
                         used_cq_runtime,
                     )?;
-                    changed = true;
                 }
                 Ok(VarResolveOutcome::Resolved) => {
                     let candidate = scratch.var_buf_a.as_str();
@@ -297,23 +368,15 @@ fn resolve_registered_impl(
                                 arena,
                                 used_cq_runtime,
                             )?;
-                            changed = true;
                         } else {
                             let cand_tid = if candidate == arena.get_string(orig_tid) {
                                 orig_tid
                             } else {
                                 arena.intern_string(candidate)?
                             };
-                            if cand_tid != orig_tid {
-                                upsert_custom_pair(
-                                    &mut scratch.custom_pairs,
-                                    reg.name_atom,
-                                    cand_tid,
-                                );
-                                changed = true;
-                            }
+                            upsert_custom_pair(&mut scratch.custom_pairs, reg.name_atom, cand_tid);
                             if !skip_light_dark {
-                                scratch.deferred_reg_vars.push((reg.name_atom, cand_tid));
+                                scratch.reg_deferred_flags.push((reg.name_atom, cand_tid));
                             }
                         }
                     } else if let Some(computed) = validate_and_compute_registered_value(
@@ -322,11 +385,13 @@ fn resolve_registered_impl(
                         parent_calc_ctx,
                         early_color_ctx,
                     ) {
-                        if computed != arena.get_string(orig_tid) {
-                            let new_tid = arena.intern_string(&computed)?;
-                            upsert_custom_pair(&mut scratch.custom_pairs, reg.name_atom, new_tid);
-                            changed = true;
-                        }
+                        let cur_tid = pair_text_id(&scratch.custom_pairs, reg.name_atom);
+                        let new_tid = if cur_tid.is_some_and(|t| arena.get_string(t) == computed) {
+                            cur_tid.unwrap_or(orig_tid)
+                        } else {
+                            arena.intern_string(&computed)?
+                        };
+                        upsert_custom_pair(&mut scratch.custom_pairs, reg.name_atom, new_tid);
                     } else {
                         revert_registered_to_fallback(
                             &mut scratch.custom_pairs,
@@ -337,13 +402,31 @@ fn resolve_registered_impl(
                             arena,
                             used_cq_runtime,
                         )?;
-                        changed = true;
                     }
                 }
             }
+            if pair_text_id(&scratch.custom_pairs, reg.name_atom) != prev_tid {
+                pass_changed = true;
+            }
+        }
+        if !pass_changed {
+            break;
         }
     }
-    Ok(changed)
+    if !skip_light_dark {
+        scratch
+            .deferred_reg_vars
+            .extend_from_slice(&scratch.reg_deferred_flags);
+    }
+    Ok(scratch.custom_pairs != scratch.reg_snapshot)
+}
+
+#[inline]
+fn pair_text_id(pairs: &[CustomVarPair], name_atom: u32) -> Option<u32> {
+    pairs
+        .iter()
+        .find(|p| p.name_atom == name_atom)
+        .map(|p| p.text_id)
 }
 
 #[expect(clippy::too_many_arguments)]

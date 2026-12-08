@@ -17,6 +17,7 @@ pub(crate) const INV_SIB_NEXT_DESC: u16 = 1 << 11;
 pub(crate) const INV_SIB_SUBSEQ_DESC: u16 = 1 << 12;
 pub(crate) const INV_HAS_ANCESTOR_PREV_NEXT: u16 = 1 << 13;
 pub(crate) const INV_HAS_ANCESTOR_PREV_ALL: u16 = 1 << 14;
+pub(crate) const INV_HAS_SUBTREE: u16 = 1 << 15;
 
 pub(crate) const INV_DESC_ALL_MASK: u16 =
     INV_DESC_CLASS | INV_DESC_ATTR | INV_DESC_ID | INV_DESC_TAG;
@@ -45,6 +46,14 @@ pub struct InvalidationMap {
     pub has_any_has_ancestor_prev_all: bool,
     pub has_any_next_sib_desc: bool,
     pub has_any_subseq_sib_desc: bool,
+    pub has_in_anc_subtree: bool,
+    pub has_in_sib_next: bool,
+    pub has_in_sib_subseq: bool,
+    pub has_in_sib_desc: bool,
+    pub sibling_dir_next: bool,
+    pub sibling_dir_subseq: bool,
+    pub sibling_dir_next_desc: bool,
+    pub sibling_dir_subseq_desc: bool,
     pub(crate) any_descendant_non_pseudo: bool,
     pub(crate) any_next_sibling: bool,
     pub(crate) any_subseq_sibling: bool,
@@ -145,7 +154,8 @@ impl InvalidationMap {
             SimpleOp::Is(inner)
             | SimpleOp::Where(inner)
             | SimpleOp::Not(inner)
-            | SimpleOp::Has(inner) => {
+            | SimpleOp::Has(inner)
+            | SimpleOp::HostFn(inner) => {
                 for sub in inner {
                     if sub.valid {
                         for comp in pool.iter_compounds(sub) {
@@ -162,8 +172,11 @@ impl InvalidationMap {
 
     fn scan_subject_has_or_nested(&mut self, part: SimpleOp<'_>, pool: &SelectorPool) {
         match part {
-            SimpleOp::Has(inner) => self.record_has_list(inner, pool),
-            SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
+            SimpleOp::Has(inner) => self.record_has_list(inner, pool, HasScope::Subject),
+            SimpleOp::Is(inner)
+            | SimpleOp::Where(inner)
+            | SimpleOp::Not(inner)
+            | SimpleOp::HostFn(inner) => {
                 for sub in inner {
                     self.record_selector(sub, pool);
                 }
@@ -172,15 +185,16 @@ impl InvalidationMap {
         }
     }
 
-    fn record_has_list(&mut self, inner: &[Selector], pool: &SelectorPool) {
+    fn record_has_list(&mut self, inner: &[Selector], pool: &SelectorPool, scope: HasScope) {
         for sub in inner {
             if !sub.valid {
                 continue;
             }
             let mut inner_has_subseq = false;
             let mut inner_has_next = false;
+            let internal_limit = usize::from(sub.compound_count).saturating_sub(1);
             for (c_idx, comp) in pool.iter_compounds(sub).enumerate() {
-                if c_idx > 0 {
+                if c_idx < internal_limit {
                     match comp.combinator_to_left {
                         Combinator::SubsequentSibling => inner_has_subseq = true,
                         Combinator::NextSibling => inner_has_next = true,
@@ -256,31 +270,63 @@ impl InvalidationMap {
             self.has_any_has_ancestor_prev_all |= is_anc_prev_all;
             self.has_any_has_ancestor_prev_next |= is_anc_prev_next;
 
+            let extra_has_flag = match scope {
+                HasScope::Subject => 0,
+                HasScope::DescendantSubtree => {
+                    self.has_in_anc_subtree = true;
+                    INV_HAS_SUBTREE
+                }
+                HasScope::Sibling {
+                    subsequent,
+                    with_descendant,
+                } => {
+                    self.has_in_sib_next |= !subsequent;
+                    self.has_in_sib_subseq |= subsequent;
+                    self.has_in_sib_desc |= with_descendant;
+                    INV_HAS_SUBTREE
+                }
+            };
+            let full_flag = flag | extra_has_flag;
+
             for comp in pool.iter_compounds(sub) {
                 for sp in comp.iter_parts() {
-                    self.record_has_part(sp, flag, pool);
+                    self.record_has_part(sp, full_flag, scope, pool);
                 }
             }
         }
     }
 
-    fn record_has_part(&mut self, part: SimpleOp<'_>, has_flag: u16, pool: &SelectorPool) {
+    fn record_has_part(
+        &mut self,
+        part: SimpleOp<'_>,
+        has_flag: u16,
+        scope: HasScope,
+        pool: &SelectorPool,
+    ) {
         match part {
             SimpleOp::Class(a) | SimpleOp::Id(a) | SimpleOp::Tag(a) => {
                 self.add_atom_flag(a, has_flag);
             }
             SimpleOp::Attr { name, .. } => self.add_atom_flag(name, has_flag),
-            SimpleOp::PseudoFlag(mask) => self.has_pseudos |= mask,
-            SimpleOp::Dir(_) => self.has_pseudos |= PseudoState::RTL,
+            SimpleOp::PseudoFlag(_)
+            | SimpleOp::Enabled
+            | SimpleOp::Link
+            | SimpleOp::AnyLink
+            | SimpleOp::Visited
+            | SimpleOp::Dir(_) => {
+                self.has_pseudos |= pseudo_invalidation_bits(part);
+            }
             SimpleOp::Is(inner)
             | SimpleOp::Where(inner)
             | SimpleOp::Not(inner)
-            | SimpleOp::Has(inner) => {
+            | SimpleOp::Has(inner)
+            | SimpleOp::HostFn(inner) => {
+                let _ = scope;
                 for sub in inner {
                     if sub.valid {
                         for comp in pool.iter_compounds(sub) {
                             for sp in comp.iter_parts() {
-                                self.record_has_part(sp, has_flag, pool);
+                                self.record_has_part(sp, has_flag, scope, pool);
                             }
                         }
                     }
@@ -299,6 +345,15 @@ impl InvalidationMap {
                     self.descendant_universal = true;
                     self.any_descendant_non_pseudo = true;
                 }
+                SimpleOp::HostFn(inner) => {
+                    self.descendant_universal = true;
+                    self.any_descendant_non_pseudo = true;
+                    for sub in inner {
+                        for comp in pool.iter_compounds(sub) {
+                            self.record_compound_descendant(comp.parts_words, pool);
+                        }
+                    }
+                }
                 SimpleOp::Class(a) => {
                     self.add_atom_flag(a, INV_DESC_CLASS);
                     self.any_descendant_non_pseudo = true;
@@ -315,11 +370,17 @@ impl InvalidationMap {
                     self.add_atom_flag(a, INV_DESC_ID);
                     self.any_descendant_non_pseudo = true;
                 }
-                SimpleOp::PseudoFlag(mask) => self.descendant_pseudos |= mask,
                 SimpleOp::Lang(_) => self.descendant_lang = true,
-                SimpleOp::Dir(_) => {
-                    self.descendant_dir = true;
-                    self.descendant_pseudos |= PseudoState::RTL;
+                SimpleOp::PseudoFlag(_)
+                | SimpleOp::Enabled
+                | SimpleOp::Link
+                | SimpleOp::AnyLink
+                | SimpleOp::Visited
+                | SimpleOp::Dir(_) => {
+                    if matches!(part, SimpleOp::Dir(_)) {
+                        self.descendant_dir = true;
+                    }
+                    self.descendant_pseudos |= pseudo_invalidation_bits(part);
                 }
                 SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
                     for sub in inner {
@@ -328,7 +389,9 @@ impl InvalidationMap {
                         }
                     }
                 }
-                SimpleOp::Has(inner) => self.record_has_list(inner, pool),
+                SimpleOp::Has(inner) => {
+                    self.record_has_list(inner, pool, HasScope::DescendantSubtree);
+                }
                 _ => {}
             }
         }
@@ -355,7 +418,13 @@ impl InvalidationMap {
                 SimpleOp::Class(a) => self.add_atom_flag(a, cls_bit),
                 SimpleOp::Attr { name, .. } => self.add_atom_flag(name, attr_bit),
                 SimpleOp::Id(a) | SimpleOp::Tag(a) => self.add_atom_flag(a, cls_bit),
-                SimpleOp::PseudoFlag(mask) => {
+                SimpleOp::PseudoFlag(_)
+                | SimpleOp::Enabled
+                | SimpleOp::Link
+                | SimpleOp::AnyLink
+                | SimpleOp::Visited
+                | SimpleOp::Dir(_) => {
+                    let mask = pseudo_invalidation_bits(part);
                     if subsequent {
                         self.sibling_subseq_pseudos |= mask;
                         if with_descendant {
@@ -367,8 +436,21 @@ impl InvalidationMap {
                             self.sibling_next_desc_pseudos |= mask;
                         }
                     }
+                    if matches!(part, SimpleOp::Dir(_)) {
+                        self.descendant_dir = true;
+                        if subsequent {
+                            self.sibling_dir_subseq = true;
+                            self.sibling_dir_subseq_desc |= with_descendant;
+                        } else {
+                            self.sibling_dir_next = true;
+                            self.sibling_dir_next_desc |= with_descendant;
+                        }
+                    }
                 }
-                SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
+                SimpleOp::Is(inner)
+                | SimpleOp::Where(inner)
+                | SimpleOp::Not(inner)
+                | SimpleOp::HostFn(inner) => {
                     for sub in inner {
                         for comp in pool.iter_compounds(sub) {
                             self.record_compound_sibling(
@@ -380,8 +462,36 @@ impl InvalidationMap {
                         }
                     }
                 }
+                SimpleOp::Has(inner) => self.record_has_list(
+                    inner,
+                    pool,
+                    HasScope::Sibling {
+                        subsequent,
+                        with_descendant,
+                    },
+                ),
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HasScope {
+    Subject,
+    DescendantSubtree,
+    Sibling { subsequent: bool, with_descendant: bool },
+}
+
+#[inline]
+const fn pseudo_invalidation_bits(part: SimpleOp<'_>) -> u32 {
+    match part {
+        SimpleOp::PseudoFlag(mask) => mask,
+        SimpleOp::Enabled => PseudoState::ENABLED | PseudoState::DISABLED,
+        SimpleOp::Link => PseudoState::LINK | PseudoState::VISITED,
+        SimpleOp::AnyLink => PseudoState::LINK,
+        SimpleOp::Visited => PseudoState::VISITED,
+        SimpleOp::Dir(_) => PseudoState::RTL,
+        _ => 0,
     }
 }

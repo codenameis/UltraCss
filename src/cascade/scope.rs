@@ -55,28 +55,29 @@ pub(super) fn sort_ordered_rules(rules: &mut [CascadeRuleEntry]) {
     });
 }
 
-fn find_enclosing_scope_root<'a, E: ElementView<'a>>(
-    s_idx: u16,
-    start_elem: E,
-    subject_elem: E,
+fn matches_scope_start<'a, E: ElementView<'a>>(
+    scope: &crate::parser::ScopeRule,
+    cand_root: E,
+    cand_bloom: AncestorBloom,
+    parent_root_id: Option<u64>,
     sheet: &Stylesheet,
-    depth: usize,
-) -> Option<u64> {
-    if depth >= MAX_SCOPE_NEST_DEPTH {
-        return None;
+) -> bool {
+    match scope.start {
+        Some(ref starts) => starts.iter().any(|s| {
+            s.valid
+                && matches_selector_with_scope(
+                    &sheet.selector_pool,
+                    s,
+                    cand_root,
+                    cand_bloom,
+                    parent_root_id,
+                )
+        }),
+        None => match parent_root_id {
+            Some(pr_id) => cand_root.node_id() == pr_id,
+            None => cand_root.is_root(),
+        },
     }
-    let mut cur = Some(start_elem);
-    let mut hop = 0usize;
-    while let Some(cand_root) = cur
-        && hop < MAX_SCOPE_ANCESTOR_HOPS
-    {
-        if is_valid_scope_root_at(s_idx, cand_root, subject_elem, sheet, depth) {
-            return Some(cand_root.node_id());
-        }
-        cur = cand_root.parent();
-        hop += 1;
-    }
-    None
 }
 
 fn is_valid_scope_root_at<'a, E: ElementView<'a>>(
@@ -92,33 +93,32 @@ fn is_valid_scope_root_at<'a, E: ElementView<'a>>(
     let Some(scope) = sheet.scope_rules.get(s_idx as usize) else {
         return false;
     };
-    let parent_root_id = if let Some(parent_idx) = scope.parent_scope {
-        let Some(pr_id) =
-            find_enclosing_scope_root(parent_idx, cand_root, subject_elem, sheet, depth + 1)
-        else {
-            return false;
-        };
-        Some(pr_id)
-    } else {
-        None
-    };
-
     let cand_bloom = cand_root.parent_bloom();
-    let matches_start = match scope.start {
-        Some(ref starts) => starts.iter().any(|s| {
-            s.valid
-                && matches_selector_with_scope(
-                    &sheet.selector_pool,
-                    s,
+    let matches_start = if let Some(parent_idx) = scope.parent_scope {
+        let mut outer_cur = Some(cand_root);
+        let mut outer_hop = 0usize;
+        let mut found = false;
+        while let Some(outer_cand) = outer_cur
+            && outer_hop < MAX_SCOPE_ANCESTOR_HOPS
+        {
+            if is_valid_scope_root_at(parent_idx, outer_cand, subject_elem, sheet, depth + 1)
+                && matches_scope_start(
+                    scope,
                     cand_root,
                     cand_bloom,
-                    parent_root_id,
+                    Some(outer_cand.node_id()),
+                    sheet,
                 )
-        }),
-        None => match parent_root_id {
-            Some(pr_id) => cand_root.node_id() == pr_id,
-            None => cand_root.is_root(),
-        },
+            {
+                found = true;
+                break;
+            }
+            outer_cur = outer_cand.parent();
+            outer_hop += 1;
+        }
+        found
+    } else {
+        matches_scope_start(scope, cand_root, cand_bloom, None, sheet)
     };
     if !matches_start {
         return false;

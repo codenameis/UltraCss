@@ -1,11 +1,15 @@
+use super::complex_grid_shape::parse_timing_functions;
+use super::complex_parse::{parse_filter_list, parse_len_pct, parse_transform_list};
+use super::gradient_parse::parse_gradient;
 use super::grammar_parse::{
-    contains_math_fn, fn_name_and_inner, has_balanced_tokens, is_timing_kw, is_valid_ident,
+    contains_math_fn, fn_name_and_inner, has_balanced_tokens, is_valid_ident,
     is_valid_len_or_pct_tok, is_valid_quoted_string, parse_shadow_layers, parse_time_ms,
     split_number_unit, split_top_level_comma,
 };
 use super::parse_css_wide_code;
+use super::shape_parse::{is_valid_round_radius_tokens, parse_clip_path};
 use crate::calc::{CalcContext, convert_length_unit, eval_length_math, eval_pure_number_math};
-use crate::color::{ColorEvalContext, Rgba8, parse_css_color_with_ctx};
+use crate::color::{ColorEvalContext, Rgba8, parse_css_color_with_ctx, uses_deferred_color};
 use crate::registry::{GrammarId, PropertyDescriptor, find_keyword};
 use crate::tokenizer::{ascii_lower_buf, split_top_level_ws};
 
@@ -62,19 +66,48 @@ fn validate_box_rect(v: &str) -> bool {
         return false;
     };
     let mut fbuf = [0u8; 8];
-    if !matches!(ascii_lower_buf(fname, &mut fbuf).unwrap_or(""), "rect" | "inset" | "xywh") {
-        return false;
+    let cctx = CalcContext::default();
+    match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
+        "rect" => {
+            let args: Vec<&str> = if inner.contains(',') {
+                split_top_level_comma(inner)
+            } else {
+                split_top_level_ws(inner)
+            };
+            args.len() == 4
+                && args
+                    .iter()
+                    .all(|a| a.eq_ignore_ascii_case("auto") || is_valid_len_or_pct_tok(a))
+        }
+        "inset" => parse_clip_path(v, &cctx).is_some(),
+        "xywh" => {
+            let parts = split_top_level_ws(inner);
+            let round_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("round"));
+            let coords = match round_pos {
+                Some(idx) => {
+                    let rad_toks = &parts[idx + 1..];
+                    if rad_toks.is_empty() || !is_valid_round_radius_tokens(rad_toks, &cctx) {
+                        return false;
+                    }
+                    &parts[..idx]
+                }
+                None => parts.as_slice(),
+            };
+            coords.len() == 4
+                && is_valid_len_or_pct_tok(coords[0])
+                && is_valid_len_or_pct_tok(coords[1])
+                && coords[2..4].iter().all(|c| {
+                    parse_len_pct(c, &cctx).is_some_and(|lp| match lp {
+                        super::complex_parse::CssLengthPct::Px(v)
+                        | super::complex_parse::CssLengthPct::Pct(v) => v >= 0.0,
+                        super::complex_parse::CssLengthPct::Calc { px, pct } => {
+                            !(pct == 0.0 && px < 0.0)
+                        }
+                    })
+                })
+        }
+        _ => false,
     }
-    let args: Vec<&str> = if inner.contains(',') {
-        split_top_level_comma(inner)
-    } else {
-        split_top_level_ws(inner)
-    };
-    !args.is_empty()
-        && args.len() <= 4
-        && args
-            .iter()
-            .all(|a| a.eq_ignore_ascii_case("auto") || is_valid_len_or_pct_tok(a))
 }
 
 pub(crate) fn validate_bg_size(v: &str) -> bool {
@@ -122,6 +155,7 @@ pub(crate) fn validate_bg_pos(v: &str) -> bool {
 }
 
 pub(crate) fn validate_bg_image(v: &str) -> bool {
+    let cctx = CalcContext::default();
     let layers = split_top_level_comma(v);
     !layers.is_empty()
         && layers.iter().all(|layer| {
@@ -135,23 +169,38 @@ pub(crate) fn validate_bg_image(v: &str) -> bool {
                 return false;
             }
             let mut fbuf = [0u8; 32];
-            matches!(
-                ascii_lower_buf(fname, &mut fbuf).unwrap_or(""),
+            match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
+                "linear-gradient"
+                | "repeating-linear-gradient"
+                | "radial-gradient"
+                | "repeating-radial-gradient"
+                | "conic-gradient"
+                | "repeating-conic-gradient" => {
+                    if uses_deferred_color(layer) {
+                        let light_ctx = ColorEvalContext {
+                            current_color: Some(Rgba8::BLACK),
+                            is_dark: false,
+                        };
+                        let dark_ctx = ColorEvalContext {
+                            current_color: Some(Rgba8::BLACK),
+                            is_dark: true,
+                        };
+                        parse_gradient(layer, &cctx, light_ctx).is_some()
+                            && parse_gradient(layer, &cctx, dark_ctx).is_some()
+                    } else {
+                        parse_gradient(layer, &cctx, ColorEvalContext::default()).is_some()
+                    }
+                }
                 "url"
-                    | "image"
-                    | "image-set"
-                    | "-webkit-image-set"
-                    | "cross-fade"
-                    | "element"
-                    | "linear-gradient"
-                    | "repeating-linear-gradient"
-                    | "radial-gradient"
-                    | "repeating-radial-gradient"
-                    | "conic-gradient"
-                    | "repeating-conic-gradient"
-                    | "-webkit-linear-gradient"
-                    | "-webkit-radial-gradient"
-            )
+                | "image"
+                | "image-set"
+                | "-webkit-image-set"
+                | "cross-fade"
+                | "element"
+                | "-webkit-linear-gradient"
+                | "-webkit-radial-gradient" => true,
+                _ => false,
+            }
         })
 }
 
@@ -182,9 +231,12 @@ pub(crate) fn validate_url_or_none(v: &str) -> bool {
         };
         let mut fbuf = [0u8; 12];
         match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
-            "circle" | "ellipse" => true,
+            "circle" | "ellipse" | "inset" | "polygon" | "path" => {
+                parse_clip_path(tok, &CalcContext::default()).is_some()
+            }
             "url" => allow_url && !inner.is_empty(),
-            "inset" | "polygon" | "path" | "shape" | "rect" | "xywh" | "ray" => !inner.is_empty(),
+            "rect" | "xywh" => validate_box_rect(tok),
+            "shape" | "ray" => !inner.is_empty(),
             _ => false,
         }
     };
@@ -206,127 +258,62 @@ pub(crate) fn validate_font_family(v: &str) -> bool {
                 return true;
             }
             let parts = split_top_level_ws(item);
+            if parts.len() == 1 && parse_css_wide_code(parts[0]).is_some() {
+                return false;
+            }
             !parts.is_empty() && parts.iter().all(|p| is_valid_ident(p))
         })
 }
 
 pub(crate) fn validate_timing_fn(v: &str) -> bool {
-    let items = split_top_level_comma(v);
-    !items.is_empty()
-        && items.iter().all(|item| {
-            if is_timing_kw(item) {
-                return true;
-            }
-            let Some((fname, inner)) = fn_name_and_inner(item) else {
-                return false;
-            };
-            let mut fbuf = [0u8; 16];
-            match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
-                "cubic-bezier" => {
-                    let args = split_top_level_comma(inner);
-                    args.len() == 4
-                        && args.iter().enumerate().all(|(idx, a)| match a.parse::<f32>() {
-                            Ok(n) if n.is_finite() => idx == 1 || idx == 3 || (0.0..=1.0).contains(&n),
-                            _ => false,
-                        })
-                }
-                "steps" => {
-                    let args = split_top_level_comma(inner);
-                    if args.is_empty() || args.len() > 2 {
-                        return false;
-                    }
-                    let Ok(cnt) = args[0].parse::<i32>() else {
-                        return false;
-                    };
-                    cnt >= 1
-                        && args.get(1).is_none_or(|p| {
-                            let mut pbuf = [0u8; 16];
-                            matches!(
-                                ascii_lower_buf(p, &mut pbuf).unwrap_or(""),
-                                "start"
-                                    | "end"
-                                    | "jump-start"
-                                    | "jump-end"
-                                    | "jump-none"
-                                    | "jump-both"
-                            )
-                        })
-                }
-                "linear" => super::complex_grid_shape::parse_timing_functions(item).is_some(),
-                _ => false,
-            }
-        })
+    parse_timing_functions(v).is_some()
+}
+
+pub(crate) fn validate_translate(v: &str) -> bool {
+    if v.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    if !is_valid_len_or_pct_tok(parts[0]) {
+        return false;
+    }
+    if parts.len() >= 2 && !is_valid_len_or_pct_tok(parts[1]) {
+        return false;
+    }
+    if let Some(&z) = parts.get(2) {
+        let cctx = CalcContext::default();
+        if let Some((num, unit)) = split_number_unit(z) {
+            return unit != "%" && convert_length_unit(num, unit, &cctx).is_some();
+        }
+        return contains_math_fn(z)
+            && eval_length_math(z, &cctx).is_some_and(|cv| !cv.is_pct_only && cv.pct == 0.0);
+    }
+    true
 }
 
 pub(crate) fn validate_transform_list(v: &str) -> bool {
-    if v.eq_ignore_ascii_case("none") {
-        return true;
-    }
-    let parts = split_top_level_ws(v);
-    if !parts.is_empty() && parts.len() <= 3 && parts.iter().all(|p| is_valid_len_or_pct_tok(p)) {
-        return true;
-    }
-    !parts.is_empty()
-        && parts.iter().all(|tok| {
-            let Some((fname, inner)) = fn_name_and_inner(tok) else {
-                return false;
-            };
-            if inner.is_empty() {
-                return false;
-            }
-            let mut fbuf = [0u8; 16];
-            matches!(
-                ascii_lower_buf(fname, &mut fbuf).unwrap_or(""),
-                "translate"
-                    | "translatex"
-                    | "translatey"
-                    | "translatez"
-                    | "translate3d"
-                    | "scale"
-                    | "scalex"
-                    | "scaley"
-                    | "scalez"
-                    | "scale3d"
-                    | "rotate"
-                    | "rotatex"
-                    | "rotatey"
-                    | "rotatez"
-                    | "rotate3d"
-                    | "skew"
-                    | "skewx"
-                    | "skewy"
-                    | "matrix"
-                    | "matrix3d"
-                    | "perspective"
-            )
-        })
+    parse_transform_list(v, &CalcContext::default()).is_some()
 }
 
 fn validate_filter_list(v: &str) -> bool {
-    if v.eq_ignore_ascii_case("none") {
-        return true;
+    let cctx = CalcContext::default();
+    if uses_deferred_color(v) {
+        let light_ctx = ColorEvalContext {
+            current_color: Some(Rgba8::BLACK),
+            is_dark: false,
+        };
+        let dark_ctx = ColorEvalContext {
+            current_color: Some(Rgba8::BLACK),
+            is_dark: true,
+        };
+        parse_filter_list(v, &cctx, light_ctx).is_some()
+            && parse_filter_list(v, &cctx, dark_ctx).is_some()
+    } else {
+        parse_filter_list(v, &cctx, ColorEvalContext::default()).is_some()
     }
-    let parts = split_top_level_ws(v);
-    !parts.is_empty()
-        && parts.iter().all(|tok| {
-            let Some((fname, inner)) = fn_name_and_inner(tok) else {
-                return false;
-            };
-            let mut fbuf = [0u8; 16];
-            match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
-                "blur"
-                | "brightness"
-                | "contrast"
-                | "grayscale"
-                | "hue-rotate"
-                | "invert"
-                | "opacity"
-                | "saturate"
-                | "sepia" => true,
-                "url" | "drop-shadow" => !inner.is_empty(),
-                _ => false,
-            }
-        })
 }
 
 fn is_valid_track_token(tok: &str) -> bool {
@@ -421,6 +408,7 @@ fn validate_number_list(v: &str) -> bool {
                     p.eq_ignore_ascii_case("fill")
                         || p.eq_ignore_ascii_case("auto")
                         || p.eq_ignore_ascii_case("drop")
+                        || p.parse::<f32>().is_ok_and(f32::is_finite)
                         || is_valid_len_or_pct_tok(p)
                         || (contains_math_fn(p) && eval_pure_number_math(p, &CalcContext::default()).is_some())
                 })
@@ -471,6 +459,7 @@ pub(crate) fn validate_extended_grammar(desc: &PropertyDescriptor, v: &str) -> b
         GrammarId::LengthPctList => validate_length_pct_list(desc, v),
         GrammarId::DecorationLine => validate_decoration_line(v),
         GrammarId::FontVariantNumeric => validate_font_variant_numeric(v),
+        GrammarId::Translate => validate_translate(v),
         GrammarId::ColorPair => {
             let light_ctx = ColorEvalContext {
                 current_color: Some(Rgba8::BLACK),

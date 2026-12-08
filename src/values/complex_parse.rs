@@ -1,9 +1,10 @@
 use crate::calc::{
     CalcContext, convert_length_unit, eval_angle_math_deg, eval_length_math, eval_pure_number_math,
 };
-use crate::color::{ColorEvalContext, CssColor, parse_css_color_with_ctx};
+use crate::color::{ColorEvalContext, CssColor};
 use crate::tokenizer::{advance_escape, ascii_lower_buf};
 
+use super::gradient_parse::parse_gradient;
 use super::grammar_parse::{
     ShadowLayer, contains_math_fn, fn_name_and_inner, parse_angle_deg, parse_shadow_layers_with_ctx,
     split_number_unit, split_top_level_comma, split_top_level_ws,
@@ -11,7 +12,6 @@ use super::grammar_parse::{
 
 const PCT_TO_FACTOR: f32 = 0.01;
 const HALF_BOX_PCT: f32 = 50.0;
-const CIRCLE_TURN_DEG: f32 = 360.0;
 
 /// Resolved length or percentage (or mixed `calc(px + %)`) produced by typed AST parsers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -357,69 +357,6 @@ pub fn parse_transform_list(raw: &str, ctx: &CalcContext) -> Option<Vec<Transfor
     Some(ops)
 }
 
-/// Parses a single CSS gradient expression into [`GradientSpec`].
-pub fn parse_gradient(
-    raw: &str,
-    ctx: &CalcContext,
-    color_ctx: ColorEvalContext,
-) -> Option<GradientSpec> {
-    let (fname, inner) = fn_name_and_inner(raw.trim())?;
-    let args = split_top_level_comma(inner);
-    if args.is_empty() || args.iter().any(|a| a.is_empty()) {
-        return None;
-    }
-    let mut fbuf = [0u8; 32];
-    let low = ascii_lower_buf(fname, &mut fbuf)?;
-    let repeating = low.starts_with("repeating-");
-    match low {
-        "linear-gradient" | "repeating-linear-gradient" => {
-            let (angle_deg, stop_start) = if let Some(deg) = parse_linear_direction(args[0], ctx) {
-                (deg, 1usize)
-            } else {
-                (180.0, 0usize)
-            };
-            let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, false)?;
-            Some(GradientSpec::Linear {
-                angle_deg,
-                repeating,
-                stops,
-            })
-        }
-        "radial-gradient" | "repeating-radial-gradient" => {
-            let (shape_or_size, position, stop_start) =
-                if is_radial_prelude(args[0], color_ctx) {
-                    let (sh, pos) = split_at_position(args[0]);
-                    (sh, pos, 1usize)
-                } else {
-                    ("ellipse".to_owned(), "center".to_owned(), 0usize)
-                };
-            let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, false)?;
-            Some(GradientSpec::Radial {
-                repeating,
-                shape_or_size,
-                position,
-                stops,
-            })
-        }
-        "conic-gradient" | "repeating-conic-gradient" => {
-            let (from_angle_deg, position, stop_start) =
-                if let Some((ang, pos)) = parse_conic_prelude(args[0], ctx) {
-                    (ang, pos, 1usize)
-                } else {
-                    (0.0, "center".to_owned(), 0usize)
-                };
-            let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, true)?;
-            Some(GradientSpec::Conic {
-                from_angle_deg,
-                position,
-                repeating,
-                stops,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Parses comma-separated `background-image` layers into [`BgImageLayer`] AST nodes.
 pub fn parse_bg_images(
     raw: &str,
@@ -522,139 +459,6 @@ fn parse_non_neg_factor(inner: &str, default_val: f32, ctx: &CalcContext) -> Opt
     }
     parse_num_or_pct_factor(inner, ctx).filter(|&v| v >= 0.0)
 }
-
-fn parse_linear_direction(s: &str, ctx: &CalcContext) -> Option<f32> {
-    if let Some(deg) = parse_angle_strict_deg(s, ctx) {
-        return Some(deg);
-    }
-    let parts = split_top_level_ws(s);
-    if parts.len() < 2 || !parts[0].eq_ignore_ascii_case("to") {
-        return None;
-    }
-    let mut horiz = 0i8;
-    let mut vert = 0i8;
-    for p in &parts[1..] {
-        let mut pbuf = [0u8; 8];
-        match ascii_lower_buf(p, &mut pbuf).unwrap_or("") {
-            "left" if horiz == 0 => horiz = -1,
-            "right" if horiz == 0 => horiz = 1,
-            "top" if vert == 0 => vert = -1,
-            "bottom" if vert == 0 => vert = 1,
-            _ => return None,
-        }
-    }
-    let deg = match (horiz, vert) {
-        (0, -1) => 0.0,
-        (1, -1) => 45.0,
-        (1, 0) => 90.0,
-        (1, 1) => 135.0,
-        (0, 1) => 180.0,
-        (-1, 1) => 225.0,
-        (-1, 0) => 270.0,
-        (-1, -1) => 315.0,
-        _ => return None,
-    };
-    Some(deg)
-}
-
-fn is_radial_prelude(first_arg: &str, color_ctx: ColorEvalContext) -> bool {
-    let parts = split_top_level_ws(first_arg);
-    let Some(&first_tok) = parts.first() else {
-        return false;
-    };
-    parse_css_color_with_ctx(first_tok, color_ctx).is_none()
-}
-
-fn parse_conic_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(f32, String)> {
-    let parts = split_top_level_ws(first_arg);
-    let mut i = 0usize;
-    let mut from_deg = 0.0f32;
-    let mut saw_kw = false;
-    if parts.get(i).is_some_and(|p| p.eq_ignore_ascii_case("from")) {
-        let ang_tok = parts.get(i + 1)?;
-        from_deg = parse_angle_strict_deg(ang_tok, ctx)?;
-        i += 2;
-        saw_kw = true;
-    }
-    let pos = if parts.get(i).is_some_and(|p| p.eq_ignore_ascii_case("at")) {
-        saw_kw = true;
-        if i + 1 >= parts.len() {
-            return None;
-        }
-        parts[i + 1..].join(" ")
-    } else if i < parts.len() {
-        return None;
-    } else {
-        "center".to_owned()
-    };
-    saw_kw.then_some((from_deg, pos))
-}
-
-fn split_at_position(s: &str) -> (String, String) {
-    let parts = split_top_level_ws(s);
-    if let Some(at_pos) = parts.iter().position(|p| p.eq_ignore_ascii_case("at")) {
-        let shape = if at_pos == 0 {
-            "ellipse".to_owned()
-        } else {
-            parts[..at_pos].join(" ")
-        };
-        let pos = if at_pos + 1 < parts.len() {
-            parts[at_pos + 1..].join(" ")
-        } else {
-            "center".to_owned()
-        };
-        (shape, pos)
-    } else {
-        (s.trim().to_owned(), "center".to_owned())
-    }
-}
-
-fn parse_color_stops(
-    args: &[&str],
-    ctx: &CalcContext,
-    color_ctx: ColorEvalContext,
-    allow_angles: bool,
-) -> Option<Vec<ColorStop>> {
-    if args.is_empty() {
-        return None;
-    }
-    let mut stops = Vec::with_capacity(args.len());
-    for arg in args {
-        let toks = split_top_level_ws(arg);
-        if toks.is_empty() {
-            return None;
-        }
-        let color_tok = toks[0];
-        let color = parse_css_color_with_ctx(color_tok, color_ctx)?;
-        let parse_stop_pos = |t: &str| -> Option<CssLengthPct> {
-            if let Some(lp) = parse_len_pct(t, ctx) {
-                return Some(lp);
-            }
-            if allow_angles && let Some(deg) = parse_angle_strict_deg(t, ctx) {
-                return Some(CssLengthPct::Pct((deg / CIRCLE_TURN_DEG) * 100.0));
-            }
-            None
-        };
-        let pos = match toks.get(1) {
-            Some(t) => Some(parse_stop_pos(t)?),
-            None => None,
-        };
-        let pos_end = match toks.get(2) {
-            Some(t) => Some(parse_stop_pos(t)?),
-            None => None,
-        };
-        if toks.len() > 3 {
-            return None;
-        }
-        stops.push(ColorStop {
-            color,
-            pos,
-            pos_end,
-        });
-    }
-    Some(stops)
-}
-
 
 pub(super) const fn default_box_center() -> CssLengthPct {
     CssLengthPct::Pct(HALF_BOX_PCT)

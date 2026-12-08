@@ -132,7 +132,7 @@ fn matches_words_rtl<'a, E: ElementView<'a>>(
     }
     let rest = words.get(total..).unwrap_or(&[]);
     if rest.is_empty() {
-        return true;
+        return matches_terminal_combinator(comb, elem, scope_root_id);
     }
     match comb {
         Combinator::None => true,
@@ -179,6 +179,10 @@ fn matches_compound<'a, E: ElementView<'a>>(
             SimpleOp::Class(a) => elem.class_atoms().contains(&a),
             SimpleOp::PseudoFlag(flag) => elem.pseudo_state().has(flag),
             SimpleOp::Root | SimpleOp::Host => elem.is_root(),
+            SimpleOp::HostFn(list) => elem.is_root()
+                && !list.is_empty()
+                && list.iter().all(|s| s.valid)
+                && list.iter().any(|s| matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
             SimpleOp::Scope => match scope_root_id {
                 Some(rid) => elem.node_id() == rid,
                 None => elem.is_root(),
@@ -240,9 +244,11 @@ fn matches_compound<'a, E: ElementView<'a>>(
             SimpleOp::Is(list) | SimpleOp::Where(list) => list
                 .iter()
                 .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
-            SimpleOp::Not(list) => !list
-                .iter()
-                .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
+            SimpleOp::Not(list) => !list.is_empty()
+                && list.iter().all(|s| s.valid)
+                && !list
+                    .iter()
+                    .any(|s| matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
             SimpleOp::Unsupported => false,
         };
         if !ok {
@@ -250,6 +256,48 @@ fn matches_compound<'a, E: ElementView<'a>>(
         }
     }
     true
+}
+
+fn matches_terminal_combinator<'a, E: ElementView<'a>>(
+    comb: Combinator,
+    elem: E,
+    scope_root_id: Option<u64>,
+) -> bool {
+    match comb {
+        Combinator::None => true,
+        Combinator::Child => {
+            scope_root_id.is_some_and(|rid| elem.parent().is_some_and(|p| p.node_id() == rid))
+        }
+        Combinator::Descendant => {
+            let Some(rid) = scope_root_id else {
+                return false;
+            };
+            let mut cur = elem.parent();
+            while let Some(p) = cur {
+                if p.node_id() == rid {
+                    return true;
+                }
+                cur = p.parent();
+            }
+            false
+        }
+        Combinator::NextSibling => {
+            scope_root_id.is_some_and(|rid| elem.prev_sibling().is_some_and(|s| s.node_id() == rid))
+        }
+        Combinator::SubsequentSibling => {
+            let Some(rid) = scope_root_id else {
+                return false;
+            };
+            let mut cur = elem.prev_sibling();
+            while let Some(s) = cur {
+                if s.node_id() == rid {
+                    return true;
+                }
+                cur = s.prev_sibling();
+            }
+            false
+        }
+    }
 }
 
 fn match_an_plus_b(index: usize, count: usize, a: i32, b: i32, from_end: bool) -> bool {

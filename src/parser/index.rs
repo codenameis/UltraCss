@@ -261,7 +261,11 @@ pub(super) fn collect_attr_atoms(sel: &Selector, pool: &SelectorPool, out: &mut 
                         out.push(name);
                     }
                 }
-                SimpleOp::Is(v) | SimpleOp::Where(v) | SimpleOp::Not(v) | SimpleOp::Has(v) => {
+                SimpleOp::Is(v)
+                | SimpleOp::Where(v)
+                | SimpleOp::Not(v)
+                | SimpleOp::Has(v)
+                | SimpleOp::HostFn(v) => {
                     for inner in v {
                         collect_attr_atoms(inner, pool, out);
                     }
@@ -427,6 +431,7 @@ impl Stylesheet {
                     self.scoped_rule_indices.push(rule_idx);
                 }
                 self.rules.push(rule);
+                self.rule_layer_nodes.push(layer_order);
             }
         }
     }

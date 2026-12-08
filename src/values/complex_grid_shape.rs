@@ -1,47 +1,11 @@
 use crate::calc::CalcContext;
 use crate::tokenizer::ascii_lower_buf;
 
-use super::complex_parse::{
-    CssLengthPct, default_box_center, parse_len_pct, parse_pct_only, unquote_css_string,
-};
+use super::complex_parse::{CssLengthPct, parse_len_pct, parse_pct_only, unquote_css_string};
 use super::grammar_parse::{
     fn_name_and_inner, is_valid_ident, is_valid_quoted_string, split_top_level_comma,
     split_top_level_ws,
 };
-
-/// Parsed CSS `clip-path` shape descriptor.
-#[derive(Clone, Debug, PartialEq)]
-pub enum BasicShape {
-    None,
-    Url(String),
-    GeometryBox(String),
-    Inset {
-        top: CssLengthPct,
-        right: CssLengthPct,
-        bottom: CssLengthPct,
-        left: CssLengthPct,
-        radius: Option<String>,
-    },
-    Circle {
-        radius: Option<CssLengthPct>,
-        center_x: CssLengthPct,
-        center_y: CssLengthPct,
-    },
-    Ellipse {
-        rx: Option<CssLengthPct>,
-        ry: Option<CssLengthPct>,
-        center_x: CssLengthPct,
-        center_y: CssLengthPct,
-    },
-    Polygon {
-        fill_rule: Option<String>,
-        points: Vec<(CssLengthPct, CssLengthPct)>,
-    },
-    Path {
-        fill_rule: Option<String>,
-        data: String,
-    },
-}
 
 /// Typed CSS Grid track size specification.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,66 +82,6 @@ pub enum ContentItem {
         separator: String,
         style: Option<String>,
     },
-}
-
-fn geometry_box_name(tok: &str) -> Option<&'static str> {
-    let mut gbuf = [0u8; 16];
-    match ascii_lower_buf(tok, &mut gbuf).unwrap_or("") {
-        "margin-box" => Some("margin-box"),
-        "border-box" => Some("border-box"),
-        "padding-box" => Some("padding-box"),
-        "content-box" => Some("content-box"),
-        "fill-box" => Some("fill-box"),
-        "stroke-box" => Some("stroke-box"),
-        "view-box" => Some("view-box"),
-        _ => None,
-    }
-}
-
-/// Parses a CSS `clip-path` declaration into a typed [`BasicShape`].
-pub fn parse_clip_path(raw: &str, ctx: &CalcContext) -> Option<BasicShape> {
-    let v = raw.trim();
-    if v.is_empty() {
-        return None;
-    }
-    if v.eq_ignore_ascii_case("none") {
-        return Some(BasicShape::None);
-    }
-    let parts = split_top_level_ws(v);
-    if parts.len() == 1
-        && let Some(g) = geometry_box_name(parts[0])
-    {
-        return Some(BasicShape::GeometryBox(g.to_owned()));
-    }
-    let shape_tok = match parts.as_slice() {
-        [only] => *only,
-        [a, b] => {
-            if geometry_box_name(a).is_some() {
-                *b
-            } else if geometry_box_name(b).is_some() {
-                *a
-            } else {
-                return None;
-            }
-        }
-        _ => return None,
-    };
-    let (fname, inner) = fn_name_and_inner(shape_tok)?;
-    let mut fbuf = [0u8; 12];
-    match ascii_lower_buf(fname, &mut fbuf).unwrap_or("") {
-        "url" => {
-            if parts.len() != 1 || inner.is_empty() {
-                return None;
-            }
-            Some(BasicShape::Url(unquote_css_string(inner)))
-        }
-        "inset" => parse_inset_shape(inner, ctx),
-        "circle" => parse_circle_shape(inner, ctx),
-        "ellipse" => parse_ellipse_shape(inner, ctx),
-        "polygon" => parse_polygon_shape(inner, ctx),
-        "path" => parse_path_shape(inner),
-        _ => None,
-    }
 }
 
 /// Parses CSS `grid-template-columns` / `grid-template-rows` into [`GridTrackItem`] AST nodes.
@@ -290,6 +194,9 @@ pub fn parse_timing_functions(raw: &str) -> Option<Vec<TimingFunction>> {
                                 }
                             }
                         };
+                        if pos == StepPosition::JumpNone && cnt < 2 {
+                            return None;
+                        }
                         TimingFunction::Steps(cnt, pos)
                     }
                     "linear" => {
@@ -297,22 +204,26 @@ pub fn parse_timing_functions(raw: &str) -> Option<Vec<TimingFunction>> {
                             return None;
                         }
                         let stops_raw = split_top_level_comma(inner);
-                        if stops_raw.is_empty() || stops_raw.iter().any(|s| s.is_empty()) {
+                        if stops_raw.len() < 2 || stops_raw.iter().any(|s| s.is_empty()) {
                             return None;
                         }
                         let mut stops = Vec::with_capacity(stops_raw.len());
                         for st in stops_raw {
                             let ws = split_top_level_ws(st);
-                            if ws.is_empty() || ws.len() > 2 {
+                            if ws.is_empty() || ws.len() > 3 {
                                 return None;
                             }
                             let out_v: f32 =
                                 ws[0].parse().ok().filter(|n: &f32| n.is_finite())?;
-                            let pct_v = match ws.get(1) {
+                            let pct_1 = match ws.get(1) {
                                 Some(p) => Some(parse_pct_only(p, &CalcContext::default())?),
                                 None => None,
                             };
-                            stops.push((out_v, pct_v));
+                            stops.push((out_v, pct_1));
+                            if let Some(p2) = ws.get(2) {
+                                let pct_2 = parse_pct_only(p2, &CalcContext::default())?;
+                                stops.push((out_v, Some(pct_2)));
+                            }
                         }
                         TimingFunction::LinearStops(stops)
                     }
@@ -508,162 +419,5 @@ fn parse_track_size(tok: &str, ctx: &CalcContext) -> Option<TrackSize> {
         CssLengthPct::Px(px) => Some(TrackSize::Px(px)),
         CssLengthPct::Pct(pct) => Some(TrackSize::Pct(pct)),
         CssLengthPct::Calc { px, pct } => Some(TrackSize::Calc { px, pct }),
-    }
-}
-
-fn parse_inset_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
-    let parts = split_top_level_ws(inner);
-    let round_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("round"));
-    let (edges_slice, radius) = match round_pos {
-        Some(idx) => {
-            if idx + 1 >= parts.len() {
-                return None;
-            }
-            (&parts[..idx], Some(parts[idx + 1..].join(" ")))
-        }
-        None => (parts.as_slice(), None),
-    };
-    if edges_slice.is_empty() || edges_slice.len() > 4 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(edges_slice.len());
-    for e in edges_slice {
-        vals.push(parse_len_pct(e, ctx)?);
-    }
-    let (top, right, bottom, left) = match vals.len() {
-        1 => (vals[0], vals[0], vals[0], vals[0]),
-        2 => (vals[0], vals[1], vals[0], vals[1]),
-        3 => (vals[0], vals[1], vals[2], vals[1]),
-        _ => (vals[0], vals[1], vals[2], vals[3]),
-    };
-    Some(BasicShape::Inset {
-        top,
-        right,
-        bottom,
-        left,
-        radius,
-    })
-}
-
-fn parse_circle_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
-    let parts = split_top_level_ws(inner);
-    let at_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("at"));
-    let (rad_slice, center) = match at_pos {
-        Some(idx) => (&parts[..idx], parse_center_xy(&parts[idx + 1..], ctx)?),
-        None => (parts.as_slice(), (default_box_center(), default_box_center())),
-    };
-    let radius = match rad_slice {
-        [] => None,
-        [r] if r.eq_ignore_ascii_case("closest-side") || r.eq_ignore_ascii_case("farthest-side") => None,
-        [r] => Some(parse_len_pct(r, ctx)?),
-        _ => return None,
-    };
-    Some(BasicShape::Circle {
-        radius,
-        center_x: center.0,
-        center_y: center.1,
-    })
-}
-
-fn parse_ellipse_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
-    let parts = split_top_level_ws(inner);
-    let at_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("at"));
-    let (rad_slice, center) = match at_pos {
-        Some(idx) => (&parts[..idx], parse_center_xy(&parts[idx + 1..], ctx)?),
-        None => (parts.as_slice(), (default_box_center(), default_box_center())),
-    };
-    let (rx, ry) = match rad_slice {
-        [] => (None, None),
-        [a, b] => {
-            let rx_v = if a.eq_ignore_ascii_case("closest-side") || a.eq_ignore_ascii_case("farthest-side") {
-                None
-            } else {
-                Some(parse_len_pct(a, ctx)?)
-            };
-            let ry_v = if b.eq_ignore_ascii_case("closest-side") || b.eq_ignore_ascii_case("farthest-side") {
-                None
-            } else {
-                Some(parse_len_pct(b, ctx)?)
-            };
-            (rx_v, ry_v)
-        }
-        _ => return None,
-    };
-    Some(BasicShape::Ellipse {
-        rx,
-        ry,
-        center_x: center.0,
-        center_y: center.1,
-    })
-}
-
-fn parse_center_xy(tokens: &[&str], ctx: &CalcContext) -> Option<(CssLengthPct, CssLengthPct)> {
-    if tokens.is_empty() || tokens.len() > 2 {
-        return None;
-    }
-    let map_pos = |t: &str, is_y: bool| -> Option<CssLengthPct> {
-        let mut pbuf = [0u8; 8];
-        match ascii_lower_buf(t, &mut pbuf).unwrap_or("") {
-            "center" => Some(default_box_center()),
-            "left" if !is_y => Some(CssLengthPct::Pct(0.0)),
-            "right" if !is_y => Some(CssLengthPct::Pct(100.0)),
-            "top" if is_y => Some(CssLengthPct::Pct(0.0)),
-            "bottom" if is_y => Some(CssLengthPct::Pct(100.0)),
-            _ => parse_len_pct(t, ctx),
-        }
-    };
-    let cx = map_pos(tokens[0], false)?;
-    let cy = match tokens.get(1) {
-        Some(&t) => map_pos(t, true)?,
-        None => default_box_center(),
-    };
-    Some((cx, cy))
-}
-
-fn parse_polygon_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
-    let args = split_top_level_comma(inner);
-    if args.is_empty() {
-        return None;
-    }
-    let mut fbuf = [0u8; 8];
-    let (fill_rule, pts_start) = if let Some(r @ ("nonzero" | "evenodd")) = ascii_lower_buf(args[0], &mut fbuf) {
-        (Some(r.to_owned()), 1usize)
-    } else {
-        (None, 0usize)
-    };
-    let pt_args = &args[pts_start..];
-    if pt_args.is_empty() {
-        return None;
-    }
-    let mut points = Vec::with_capacity(pt_args.len());
-    for pair in pt_args {
-        let ws = split_top_level_ws(pair);
-        if ws.len() != 2 {
-            return None;
-        }
-        points.push((parse_len_pct(ws[0], ctx)?, parse_len_pct(ws[1], ctx)?));
-    }
-    Some(BasicShape::Polygon { fill_rule, points })
-}
-
-fn parse_path_shape(inner: &str) -> Option<BasicShape> {
-    let args = split_top_level_comma(inner);
-    match args.as_slice() {
-        [data] if is_valid_quoted_string(data) => Some(BasicShape::Path {
-            fill_rule: None,
-            data: unquote_css_string(data),
-        }),
-        [rule, data] if is_valid_quoted_string(data) => {
-            let mut rbuf = [0u8; 8];
-            let r = ascii_lower_buf(rule, &mut rbuf)?;
-            if !matches!(r, "nonzero" | "evenodd") {
-                return None;
-            }
-            Some(BasicShape::Path {
-                fill_rule: Some(r.to_owned()),
-                data: unquote_css_string(data),
-            })
-        }
-        _ => None,
     }
 }

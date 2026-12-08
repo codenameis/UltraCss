@@ -155,7 +155,7 @@ fn mix_premul_triplets(
 }
 
 /// Evaluates `color-mix(in <space> [<hue-method>], c1 [p1], c2 [p2])` with premultiplied alpha.
-pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext) -> Option<CssColor> {
+pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<CssColor> {
     let args = split_top_level_commas(inner);
     if args.len() != 3 {
         return None;
@@ -178,8 +178,8 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext) -> Option<CssC
         return None;
     }
 
-    let (c1, p1) = parse_mix_stop(args[1], ctx)?;
-    let (c2, p2) = parse_mix_stop(args[2], ctx)?;
+    let (c1, p1) = parse_mix_stop(args[1], ctx, depth + 1)?;
+    let (c2, p2) = parse_mix_stop(args[2], ctx, depth + 1)?;
 
     let (w1, w2, alpha_mult) = match (p1, p2) {
         (None, None) => (0.5, 0.5, 1.0),
@@ -397,19 +397,23 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext) -> Option<CssC
 
 fn parse_stop_pct(tok: &str) -> Option<f32> {
     let pct_str = tok.strip_suffix('%')?;
-    let pct: f32 = pct_str.trim().parse().ok()?;
+    let pct: f32 = pct_str.parse().ok()?;
     (pct.is_finite() && (0.0..=100.0).contains(&pct)).then_some(pct * PCT_TO_FACTOR)
 }
 
-fn parse_mix_stop(stop: &str, ctx: ColorEvalContext) -> Option<(CssColor, Option<f32>)> {
+fn parse_mix_stop(
+    stop: &str,
+    ctx: ColorEvalContext,
+    depth: usize,
+) -> Option<(CssColor, Option<f32>)> {
     let trimmed = stop.trim();
-    let mut depth = 0usize;
+    let mut depth_p = 0usize;
     let mut last_ws = None;
     for (idx, ch) in trimmed.char_indices() {
         match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            c if c.is_ascii_whitespace() && depth == 0 => last_ws = Some(idx),
+            '(' => depth_p += 1,
+            ')' => depth_p = depth_p.saturating_sub(1),
+            c if c.is_ascii_whitespace() && depth_p == 0 => last_ws = Some(idx),
             _ => {}
         }
     }
@@ -417,11 +421,11 @@ fn parse_mix_stop(stop: &str, ctx: ColorEvalContext) -> Option<(CssColor, Option
         let head = trimmed.get(..ws)?.trim();
         let tail = trimmed.get(ws..)?.trim();
         if let Some(factor) = parse_stop_pct(tail) {
-            return Some((parse_css_color_inner(head, ctx)?, Some(factor)));
+            return Some((parse_css_color_inner(head, ctx, depth)?, Some(factor)));
         }
         if let Some(factor) = parse_stop_pct(head) {
-            return Some((parse_css_color_inner(tail, ctx)?, Some(factor)));
+            return Some((parse_css_color_inner(tail, ctx, depth)?, Some(factor)));
         }
     }
-    Some((parse_css_color_inner(trimmed, ctx)?, None))
+    Some((parse_css_color_inner(trimmed, ctx, depth)?, None))
 }

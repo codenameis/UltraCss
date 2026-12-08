@@ -23,6 +23,8 @@ pub const SH_SEQUENCE: u8 = 15;
 pub const SH_ALL: u8 = 16;
 pub const SH_WHITE_SPACE: u8 = 17;
 pub const SH_TEXT_DECORATION: u8 = 18;
+pub const SH_BG_POSITION: u8 = 19;
+pub const SH_FONT_VARIANT: u8 = 20;
 
 const fn sh(name: &'static str, kind: u8, targets: &'static [&'static str]) -> ShorthandSpec {
     ShorthandSpec { name, kind, targets }
@@ -68,7 +70,7 @@ pub fn build_shorthands() -> Vec<ShorthandSpec> {
         sh("place-content", SH_TWO_AXIS, &["align-content", "justify-content"]),
         sh("place-items", SH_TWO_AXIS, &["align-items", "justify-items"]),
         sh("place-self", SH_TWO_AXIS, &["align-self", "justify-self"]),
-        sh("background-position", SH_TWO_AXIS, &["background-position-x", "background-position-y"]),
+        sh("background-position", SH_BG_POSITION, &["background-position-x", "background-position-y"]),
         sh("background-repeat-xy", SH_TWO_AXIS, &["background-repeat-x", "background-repeat-y"]),
         sh("animation-range", SH_TWO_AXIS, &["animation-range-start", "animation-range-end"]),
         sh("pause", SH_TWO_AXIS, &["pause-before", "pause-after"]),
@@ -120,7 +122,7 @@ pub fn build_shorthands() -> Vec<ShorthandSpec> {
         sh("grid", SH_GRID, &["grid-template-rows", "grid-template-columns", "grid-template-areas", "grid-auto-flow", "grid-auto-rows", "grid-auto-columns"]),
         sh("background", SH_BACKGROUND, &["background-color", "background-image", "background-repeat", "background-attachment", "background-position-x", "background-position-y", "background-size", "background-origin", "background-clip"]),
         sh("font", SH_FONT, &["font-style", "font-variant-caps", "font-weight", "font-size", "line-height", "font-family"]),
-        sh("font-variant", SH_SEQUENCE, &["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-east-asian", "font-variant-position"]),
+        sh("font-variant", SH_FONT_VARIANT, &["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-east-asian", "font-variant-position"]),
         sh("font-synthesis", SH_SEQUENCE, &["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps"]),
         sh("transition", SH_TRANSITION, &["transition-property", "transition-duration", "transition-timing-function", "transition-delay"]),
         sh("animation", SH_ANIMATION, &["animation-name", "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state"]),
@@ -326,8 +328,6 @@ pub fn build_vendor_aliases() -> Vec<(&'static str, &'static str)> {
         ("-webkit-text-emphasis-position", "text-emphasis-position"),
         ("-webkit-text-underline-position", "text-underline-position"),
         ("-webkit-text-fill-color", "color"),
-        ("-webkit-text-stroke-color", "border-top-color"),
-        ("-webkit-text-stroke-width", "border-top-width"),
         ("-webkit-columns", "columns"),
         ("-moz-columns", "columns"),
         ("-webkit-column-count", "column-count"),

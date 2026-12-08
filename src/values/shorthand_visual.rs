@@ -1,16 +1,119 @@
 use super::grammar_parse::{
-    contains_math_fn, is_timing_kw, is_valid_font_weight_num, parse_time_ms, split_number_unit,
-    split_top_level_comma, split_top_level_ws,
+    contains_math_fn, is_timing_kw, is_valid_font_weight_num, is_valid_len_or_pct_tok,
+    parse_time_ms, split_number_unit, split_top_level_comma, split_top_level_ws,
 };
 use super::shorthand::{invalid_shorthand, reset_omitted_targets};
-use super::validators::{validate_bg_image, validate_bg_pos, validate_bg_size};
-use super::compile_longhand;
+use super::validators::{validate_bg_image, validate_bg_size};
+use super::{compile_longhand_subtoken, is_valid_color_token, parse_css_wide_code};
 use crate::bytecode::DeclarationPool;
 use crate::calc::{CalcContext, eval_length_math};
-use crate::color::parse_css_color;
 use crate::error::CssError;
 use crate::registry::{PropertyId, ShorthandId};
 use crate::tokenizer::{ascii_lower_buf, split_once_top_level};
+
+#[derive(Clone, Copy)]
+enum PosTok<'a> {
+    Center,
+    HorizKw(&'a str),
+    VertKw(&'a str),
+    LenPct(&'a str),
+}
+
+fn classify_pos_tok(tok: &str) -> Option<PosTok<'_>> {
+    let mut pbuf = [0u8; 8];
+    match ascii_lower_buf(tok, &mut pbuf).unwrap_or("") {
+        "center" => Some(PosTok::Center),
+        "left" | "right" => Some(PosTok::HorizKw(tok)),
+        "top" | "bottom" => Some(PosTok::VertKw(tok)),
+        _ => is_valid_len_or_pct_tok(tok).then_some(PosTok::LenPct(tok)),
+    }
+}
+
+pub(super) fn parse_bg_position_layer(tokens: &[&str]) -> Option<(String, String)> {
+    match tokens.len() {
+        1 => match classify_pos_tok(tokens[0])? {
+            PosTok::Center => Some(("center".to_owned(), "center".to_owned())),
+            PosTok::HorizKw(x) | PosTok::LenPct(x) => Some((x.to_owned(), "center".to_owned())),
+            PosTok::VertKw(y) => Some(("center".to_owned(), y.to_owned())),
+        },
+        2 => match (classify_pos_tok(tokens[0])?, classify_pos_tok(tokens[1])?) {
+            (PosTok::HorizKw(x), PosTok::VertKw(y) | PosTok::LenPct(y))
+            | (PosTok::LenPct(x), PosTok::VertKw(y) | PosTok::LenPct(y)) => {
+                Some((x.to_owned(), y.to_owned()))
+            }
+            (PosTok::HorizKw(x), PosTok::Center) | (PosTok::LenPct(x), PosTok::Center) => {
+                Some((x.to_owned(), "center".to_owned()))
+            }
+            (PosTok::Center, PosTok::VertKw(y) | PosTok::LenPct(y)) => {
+                Some(("center".to_owned(), y.to_owned()))
+            }
+            (PosTok::Center, PosTok::Center) => Some(("center".to_owned(), "center".to_owned())),
+            (PosTok::Center, PosTok::HorizKw(x)) => Some((x.to_owned(), "center".to_owned())),
+            (PosTok::VertKw(y), PosTok::HorizKw(x)) => Some((x.to_owned(), y.to_owned())),
+            (PosTok::VertKw(y), PosTok::Center) => Some(("center".to_owned(), y.to_owned())),
+            _ => None,
+        },
+        3 | 4 => {
+            let mut x_val: Option<String> = None;
+            let mut y_val: Option<String> = None;
+            let mut i = 0usize;
+            for _ in 0..2 {
+                let tok = *tokens.get(i)?;
+                match classify_pos_tok(tok)? {
+                    PosTok::Center => {
+                        if x_val.is_none() && y_val.is_some() {
+                            x_val = Some("center".to_owned());
+                        } else if y_val.is_none() && x_val.is_some() {
+                            y_val = Some("center".to_owned());
+                        } else if x_val.is_none() && y_val.is_none() {
+                            x_val = Some("center".to_owned());
+                        } else {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    PosTok::HorizKw(edge) => {
+                        if x_val.is_some() && y_val.is_none() && x_val.as_deref() == Some("center") {
+                            y_val = x_val.take();
+                        }
+                        if x_val.is_some() {
+                            return None;
+                        }
+                        i += 1;
+                        if let Some(&next) = tokens.get(i)
+                            && let Some(PosTok::LenPct(off)) = classify_pos_tok(next)
+                        {
+                            x_val = Some(format!("{edge} {off}"));
+                            i += 1;
+                        } else {
+                            x_val = Some(edge.to_owned());
+                        }
+                    }
+                    PosTok::VertKw(edge) => {
+                        if y_val.is_some() {
+                            return None;
+                        }
+                        i += 1;
+                        if let Some(&next) = tokens.get(i)
+                            && let Some(PosTok::LenPct(off)) = classify_pos_tok(next)
+                        {
+                            y_val = Some(format!("{edge} {off}"));
+                            i += 1;
+                        } else {
+                            y_val = Some(edge.to_owned());
+                        }
+                    }
+                    PosTok::LenPct(_) => return None,
+                }
+            }
+            if i != tokens.len() {
+                return None;
+            }
+            Some((x_val?, y_val?))
+        }
+        _ => None,
+    }
+}
 
 #[inline]
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
@@ -34,10 +137,24 @@ fn compile_layered_strs(
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
     if layers.len() == 1 {
-        compile_longhand(pid, layers[0], important, pool)
+        compile_longhand_subtoken(pid, layers[0], important, pool)
     } else {
         let joined = layers.join(", ");
-        compile_longhand(pid, &joined, important, pool)
+        compile_longhand_subtoken(pid, &joined, important, pool)
+    }
+}
+
+fn compile_layered_owned(
+    pid: PropertyId,
+    layers: &[String],
+    important: bool,
+    pool: &mut DeclarationPool,
+) -> Result<(), CssError> {
+    if layers.len() == 1 {
+        compile_longhand_subtoken(pid, &layers[0], important, pool)
+    } else {
+        let joined = join_comma_layers(layers);
+        compile_longhand_subtoken(pid, &joined, important, pool)
     }
 }
 
@@ -61,8 +178,8 @@ pub(super) fn expand_background(
     let mut images: Vec<&str> = Vec::with_capacity(layers.len());
     let mut repeats: Vec<String> = Vec::with_capacity(layers.len());
     let mut attaches: Vec<&str> = Vec::with_capacity(layers.len());
-    let mut pos_xs: Vec<&str> = Vec::with_capacity(layers.len());
-    let mut pos_ys: Vec<&str> = Vec::with_capacity(layers.len());
+    let mut pos_xs: Vec<String> = Vec::with_capacity(layers.len());
+    let mut pos_ys: Vec<String> = Vec::with_capacity(layers.len());
     let mut sizes: Vec<String> = Vec::with_capacity(layers.len());
     let mut origins: Vec<&str> = Vec::with_capacity(layers.len());
     let mut clips: Vec<&str> = Vec::with_capacity(layers.len());
@@ -77,8 +194,8 @@ pub(super) fn expand_background(
         let mut l_repeat_a: Option<&str> = None;
         let mut l_repeat_b: Option<&str> = None;
         let mut l_attach: Option<&str> = None;
-        let mut l_pos_x: Option<&str> = None;
-        let mut l_pos_y: Option<&str> = None;
+        let mut l_pos_tokens: Vec<&str> = Vec::with_capacity(4);
+        let mut l_pos_done = false;
         let mut l_size: Option<String> = None;
         let mut l_origin: Option<&str> = None;
         let mut l_clip: Option<&str> = None;
@@ -88,9 +205,12 @@ pub(super) fn expand_background(
             let tok = parts[i];
             let mut tbuf = [0u8; 16];
             let low = ascii_lower_buf(tok, &mut tbuf).unwrap_or("");
-            if parse_css_color(tok).is_some() {
+            if is_valid_color_token(tok) {
                 if !is_last || saw_color_in_layer {
                     return Err(invalid_shorthand(sid, v));
+                }
+                if !l_pos_tokens.is_empty() {
+                    l_pos_done = true;
                 }
                 saw_color_in_layer = true;
                 color = Some(tok);
@@ -98,11 +218,17 @@ pub(super) fn expand_background(
                 if l_image.is_some() {
                     return Err(invalid_shorthand(sid, v));
                 }
+                if !l_pos_tokens.is_empty() {
+                    l_pos_done = true;
+                }
                 l_image = Some(tok);
             } else if matches!(
                 low,
                 "repeat" | "repeat-x" | "repeat-y" | "no-repeat" | "space" | "round"
             ) {
+                if !l_pos_tokens.is_empty() {
+                    l_pos_done = true;
+                }
                 if l_repeat_a.is_none() {
                     l_repeat_a = Some(tok);
                 } else if l_repeat_b.is_none()
@@ -116,6 +242,9 @@ pub(super) fn expand_background(
                     return Err(invalid_shorthand(sid, v));
                 }
             } else if matches!(low, "scroll" | "fixed" | "local") {
+                if !l_pos_tokens.is_empty() {
+                    l_pos_done = true;
+                }
                 if l_attach.is_some() {
                     return Err(invalid_shorthand(sid, v));
                 }
@@ -124,6 +253,9 @@ pub(super) fn expand_background(
                 low,
                 "border-box" | "padding-box" | "content-box" | "text"
             ) {
+                if !l_pos_tokens.is_empty() {
+                    l_pos_done = true;
+                }
                 if l_origin.is_none() && low != "text" {
                     l_origin = Some(tok);
                     l_clip = Some(tok);
@@ -131,20 +263,19 @@ pub(super) fn expand_background(
                     l_clip = Some(tok);
                 }
             } else if let Some((pos_p, raw_sz)) = split_once_top_level(tok, '/') {
-                if !pos_p.is_empty() {
-                    if !validate_bg_pos(pos_p) {
+                let pos_pt = pos_p.trim();
+                if !pos_pt.is_empty() {
+                    if l_pos_done || classify_pos_tok(pos_pt).is_none() || l_pos_tokens.len() >= 4 {
                         return Err(invalid_shorthand(sid, v));
                     }
-                    if l_pos_x.is_none() {
-                        l_pos_x = Some(pos_p);
-                    } else if l_pos_y.is_none() {
-                        l_pos_y = Some(pos_p);
-                    } else {
-                        return Err(invalid_shorthand(sid, v));
-                    }
+                    l_pos_tokens.push(pos_pt);
                 }
-                let first_sz = if !raw_sz.is_empty() {
-                    raw_sz
+                if l_pos_tokens.is_empty() || l_size.is_some() {
+                    return Err(invalid_shorthand(sid, v));
+                }
+                l_pos_done = true;
+                let first_sz = if !raw_sz.trim().is_empty() {
+                    raw_sz.trim()
                 } else {
                     let Some(&next_sz) = parts.get(i + 1) else {
                         return Err(invalid_shorthand(sid, v));
@@ -152,7 +283,7 @@ pub(super) fn expand_background(
                     i += 1;
                     next_sz
                 };
-                if !validate_bg_size(first_sz) || l_size.is_some() {
+                if split_once_top_level(first_sz, '/').is_some() || !validate_bg_size(first_sz) {
                     return Err(invalid_shorthand(sid, v));
                 }
                 if !first_sz.eq_ignore_ascii_case("cover")
@@ -165,14 +296,11 @@ pub(super) fn expand_background(
                 } else {
                     l_size = Some(first_sz.to_owned());
                 }
-            } else if validate_bg_pos(tok) {
-                if l_pos_x.is_none() {
-                    l_pos_x = Some(tok);
-                } else if l_pos_y.is_none() {
-                    l_pos_y = Some(tok);
-                } else {
+            } else if classify_pos_tok(tok).is_some() {
+                if l_pos_done || l_pos_tokens.len() >= 4 {
                     return Err(invalid_shorthand(sid, v));
                 }
+                l_pos_tokens.push(tok);
             } else {
                 return Err(invalid_shorthand(sid, v));
             }
@@ -186,13 +314,13 @@ pub(super) fn expand_background(
         };
         repeats.push(rep);
         attaches.push(l_attach.unwrap_or("scroll"));
-        let (px_val, py_val) = match (l_pos_x, l_pos_y) {
-            (Some(a), Some(b)) => (a, b),
-            (Some(a), None) if a.eq_ignore_ascii_case("top") || a.eq_ignore_ascii_case("bottom") => {
-                ("center", a)
-            }
-            (Some(a), None) => (a, "center"),
-            _ => ("0%", "0%"),
+        let (px_val, py_val) = if l_pos_tokens.is_empty() {
+            ("0%".to_owned(), "0%".to_owned())
+        } else {
+            let Some(pair) = parse_bg_position_layer(&l_pos_tokens) else {
+                return Err(invalid_shorthand(sid, v));
+            };
+            pair
         };
         pos_xs.push(px_val);
         pos_ys.push(py_val);
@@ -201,23 +329,13 @@ pub(super) fn expand_background(
         clips.push(l_clip.unwrap_or("border-box"));
     }
 
-    compile_longhand(PropertyId(targets[0]), color.unwrap_or("transparent"), important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[0]), color.unwrap_or("transparent"), important, pool)?;
     compile_layered_strs(PropertyId(targets[1]), &images, important, pool)?;
-    let rep_joined = if repeats.len() == 1 {
-        repeats[0].clone()
-    } else {
-        join_comma_layers(&repeats)
-    };
-    compile_longhand(PropertyId(targets[2]), &rep_joined, important, pool)?;
+    compile_layered_owned(PropertyId(targets[2]), &repeats, important, pool)?;
     compile_layered_strs(PropertyId(targets[3]), &attaches, important, pool)?;
-    compile_layered_strs(PropertyId(targets[4]), &pos_xs, important, pool)?;
-    compile_layered_strs(PropertyId(targets[5]), &pos_ys, important, pool)?;
-    let sz_joined = if sizes.len() == 1 {
-        sizes[0].clone()
-    } else {
-        join_comma_layers(&sizes)
-    };
-    compile_longhand(PropertyId(targets[6]), &sz_joined, important, pool)?;
+    compile_layered_owned(PropertyId(targets[4]), &pos_xs, important, pool)?;
+    compile_layered_owned(PropertyId(targets[5]), &pos_ys, important, pool)?;
+    compile_layered_owned(PropertyId(targets[6]), &sizes, important, pool)?;
     compile_layered_strs(PropertyId(targets[7]), &origins, important, pool)?;
     compile_layered_strs(PropertyId(targets[8]), &clips, important, pool)?;
     Ok(())
@@ -251,10 +369,16 @@ pub(super) fn expand_font(
     let mut style = "normal";
     let mut caps = "normal";
     let mut weight = "normal";
+    let mut seen_style = false;
+    let mut seen_caps = false;
+    let mut seen_weight = false;
     let mut size_idx: Option<usize> = None;
 
     for (idx, tok) in parts.iter().enumerate() {
-        let sz_candidate = tok.split_once('/').map_or(*tok, |(s, _)| s);
+        if parse_css_wide_code(tok).is_some() {
+            return Err(invalid_shorthand(sid, v));
+        }
+        let sz_candidate = split_once_top_level(tok, '/').map_or(*tok, |(s, _)| s.trim());
         let mut sbuf = [0u8; 16];
         let is_size_kw = matches!(
             ascii_lower_buf(sz_candidate, &mut sbuf).unwrap_or(""),
@@ -269,19 +393,26 @@ pub(super) fn expand_font(
                 | "smaller"
                 | "larger"
         );
-        if split_number_unit(sz_candidate).is_some_and(|(_, u)| !u.is_empty()) || is_size_kw {
+        let is_len_sz = split_number_unit(sz_candidate).is_some_and(|(n, u)| !u.is_empty() || n == 0.0)
+            || (contains_math_fn(sz_candidate)
+                && eval_length_math(sz_candidate, &CalcContext::default()).is_some());
+        if is_len_sz || is_size_kw {
             size_idx = Some(idx);
             break;
-        } else if tok.eq_ignore_ascii_case("italic") || tok.eq_ignore_ascii_case("oblique") {
+        } else if (tok.eq_ignore_ascii_case("italic") || tok.eq_ignore_ascii_case("oblique")) && !seen_style {
             style = tok;
-        } else if tok.eq_ignore_ascii_case("small-caps") {
+            seen_style = true;
+        } else if tok.eq_ignore_ascii_case("small-caps") && !seen_caps {
             caps = tok;
-        } else if tok.eq_ignore_ascii_case("bold")
-            || tok.eq_ignore_ascii_case("bolder")
-            || tok.eq_ignore_ascii_case("lighter")
-            || tok.parse::<f32>().is_ok_and(is_valid_font_weight_num)
+            seen_caps = true;
+        } else if !seen_weight
+            && (tok.eq_ignore_ascii_case("bold")
+                || tok.eq_ignore_ascii_case("bolder")
+                || tok.eq_ignore_ascii_case("lighter")
+                || tok.parse::<f32>().is_ok_and(is_valid_font_weight_num))
         {
             weight = tok;
+            seen_weight = true;
         } else if !tok.eq_ignore_ascii_case("normal") {
             return Err(invalid_shorthand(sid, v));
         }
@@ -290,20 +421,53 @@ pub(super) fn expand_font(
     let Some(sidx) = size_idx else {
         return Err(invalid_shorthand(sid, v));
     };
-    if sidx + 1 >= parts.len() {
+    let (sz, lh, fam_start) = match split_once_top_level(parts[sidx], '/') {
+        Some((s, l)) => {
+            let lt = l.trim();
+            if split_once_top_level(lt, '/').is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            if lt.is_empty() {
+                let Some(&next_lh) = parts.get(sidx + 1) else {
+                    return Err(invalid_shorthand(sid, v));
+                };
+                (s.trim(), next_lh, sidx + 2)
+            } else {
+                (s.trim(), lt, sidx + 1)
+            }
+        }
+        None => {
+            if let Some(&next) = parts.get(sidx + 1) {
+                if next == "/" {
+                    let Some(&next_lh) = parts.get(sidx + 2) else {
+                        return Err(invalid_shorthand(sid, v));
+                    };
+                    (parts[sidx], next_lh, sidx + 3)
+                } else if let Some(rest) = next.strip_prefix('/') {
+                    let lt = rest.trim();
+                    if lt.is_empty() || split_once_top_level(lt, '/').is_some() {
+                        return Err(invalid_shorthand(sid, v));
+                    }
+                    (parts[sidx], lt, sidx + 2)
+                } else {
+                    (parts[sidx], "normal", sidx + 1)
+                }
+            } else {
+                return Err(invalid_shorthand(sid, v));
+            }
+        }
+    };
+    if fam_start >= parts.len() {
         return Err(invalid_shorthand(sid, v));
     }
-    let (sz, lh) = parts[sidx]
-        .split_once('/')
-        .map_or((parts[sidx], "normal"), |(s, l)| (s, l));
-    let fam = parts[sidx + 1..].join(" ");
+    let fam = parts[fam_start..].join(" ");
 
-    compile_longhand(PropertyId(targets[0]), style, important, pool)?;
-    compile_longhand(PropertyId(targets[1]), caps, important, pool)?;
-    compile_longhand(PropertyId(targets[2]), weight, important, pool)?;
-    compile_longhand(PropertyId(targets[3]), sz, important, pool)?;
-    compile_longhand(PropertyId(targets[4]), lh, important, pool)?;
-    compile_longhand(PropertyId(targets[5]), &fam, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[0]), style, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[1]), caps, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[2]), weight, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[3]), sz, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[4]), lh, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[5]), &fam, important, pool)?;
     Ok(())
 }
 
@@ -314,12 +478,16 @@ pub(super) fn expand_transition(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
+    if targets.len() < 4 {
+        return Err(invalid_shorthand(sid, v));
+    }
     if v.eq_ignore_ascii_case("none") {
-        reset_omitted_targets(targets, &[], important, pool)?;
+        compile_longhand_subtoken(PropertyId(targets[0]), "none", important, pool)?;
+        reset_omitted_targets(targets, &[0], important, pool)?;
         return Ok(());
     }
     let items = split_top_level_comma(v);
-    if items.is_empty() || items.iter().any(|it| it.is_empty()) || targets.len() < 4 {
+    if items.is_empty() || items.iter().any(|it| it.is_empty()) {
         return Err(invalid_shorthand(sid, v));
     }
     let mut props = Vec::with_capacity(items.len());
@@ -334,6 +502,9 @@ pub(super) fn expand_transition(
         let mut tf_opt = None;
         let mut del_opt = None;
         for tok in split_top_level_ws(item) {
+            if parse_css_wide_code(tok).is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
             if parse_time_ms(tok).is_some() {
                 if time_seen == 0 {
                     d_opt = Some(tok);
@@ -398,8 +569,12 @@ pub(super) fn expand_animation(
         let mut iter_seen = false;
         let mut dir_seen = false;
         let mut fill_seen = false;
+        let mut ambiguous_none = false;
         let mut play_seen = false;
         for tok in split_top_level_ws(item) {
+            if parse_css_wide_code(tok).is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
             let mut abuf = [0u8; 20];
             let low = ascii_lower_buf(tok, &mut abuf).unwrap_or("");
             if parse_time_ms(tok).is_some() {
@@ -433,9 +608,32 @@ pub(super) fn expand_animation(
             {
                 dir_seen = true;
                 layer[5] = tok;
-            } else if !fill_seen && matches!(low, "forwards" | "backwards" | "both") {
-                fill_seen = true;
-                layer[6] = tok;
+            } else if low == "none" {
+                if !fill_seen && !nm_seen {
+                    fill_seen = true;
+                    ambiguous_none = true;
+                    layer[6] = tok;
+                } else if !fill_seen {
+                    fill_seen = true;
+                    layer[6] = tok;
+                } else if !nm_seen {
+                    nm_seen = true;
+                    layer[0] = tok;
+                } else {
+                    return Err(invalid_shorthand(sid, v));
+                }
+            } else if matches!(low, "forwards" | "backwards" | "both") {
+                if !fill_seen {
+                    fill_seen = true;
+                    layer[6] = tok;
+                } else if ambiguous_none && !nm_seen {
+                    nm_seen = true;
+                    layer[0] = "none";
+                    layer[6] = tok;
+                    ambiguous_none = false;
+                } else {
+                    return Err(invalid_shorthand(sid, v));
+                }
             } else if !play_seen && matches!(low, "running" | "paused") {
                 play_seen = true;
                 layer[7] = tok;

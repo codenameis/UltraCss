@@ -5,12 +5,29 @@ use super::spaces::{
     oklab_to_linear_srgb, srgb_comp_to_linear, xyz_d65_to_linear_srgb,
 };
 use super::{
-    ColorEvalContext, CssColor, Rgba8, lookup_named_color, split_once_top, split_top_level_commas,
+    ColorEvalContext, CssColor, MAX_COLOR_DEPTH, Rgba8, lookup_named_color, split_color_slash,
+    split_top_level_commas,
 };
-use crate::calc::{CalcContext, eval_number_or_pct_math};
-use crate::tokenizer::{ascii_lower_buf, split_top_level_ws};
+use crate::calc::{
+    CalcContext, eval_angle_math_deg, eval_number_or_pct_math, eval_pure_number_math,
+};
+use crate::tokenizer::{ascii_lower_buf, is_css_math_fn_name, split_top_level_ws};
 
-pub(super) fn parse_css_color_inner(raw: &str, ctx: ColorEvalContext) -> Option<CssColor> {
+pub(super) fn is_math_fn_call(t: &str) -> bool {
+    let Some(open) = t.find('(') else {
+        return false;
+    };
+    t.get(..open).is_some_and(is_css_math_fn_name)
+}
+
+pub(super) fn parse_css_color_inner(
+    raw: &str,
+    ctx: ColorEvalContext,
+    depth: usize,
+) -> Option<CssColor> {
+    if depth >= MAX_COLOR_DEPTH {
+        return None;
+    }
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -28,45 +45,45 @@ pub(super) fn parse_css_color_inner(raw: &str, ctx: ColorEvalContext) -> Option<
         return parse_hex(hex).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "light-dark(") {
-        return parse_light_dark(inner, ctx);
+        return parse_light_dark(inner, ctx, depth);
     }
     if let Some(inner) = strip_fn(s, "rgb(").or_else(|| strip_fn(s, "rgba(")) {
-        return parse_rgb_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_rgb_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "hsl(").or_else(|| strip_fn(s, "hsla(")) {
-        return parse_hsl_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_hsl_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "hwb(") {
-        return parse_hwb_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_hwb_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "lab(") {
-        return parse_lab_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_lab_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "lch(") {
-        return parse_lch_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_lch_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "oklab(") {
-        return parse_oklab_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_oklab_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "oklch(") {
-        return parse_oklch_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_oklch_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "color(") {
-        return parse_color_fn_inner(inner, ctx).map(CssColor::Rgba);
+        return parse_color_fn_inner(inner, ctx, depth).map(CssColor::Rgba);
     }
     if let Some(inner) = strip_fn(s, "color-mix(") {
-        return parse_color_mix(inner, ctx);
+        return parse_color_mix(inner, ctx, depth);
     }
     lookup_named_color(s).map(CssColor::Rgba)
 }
 
-fn parse_light_dark(inner: &str, ctx: ColorEvalContext) -> Option<CssColor> {
+fn parse_light_dark(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<CssColor> {
     let args = split_top_level_commas(inner);
     if args.len() != 2 {
         return None;
     }
-    let light = parse_css_color_inner(args[0], ctx)?;
-    let dark = parse_css_color_inner(args[1], ctx)?;
+    let light = parse_css_color_inner(args[0], ctx, depth + 1)?;
+    let dark = parse_css_color_inner(args[1], ctx, depth + 1)?;
     Some(if ctx.is_dark { dark } else { light })
 }
 
@@ -142,59 +159,68 @@ fn parse_hex(hex: &str) -> Option<Rgba8> {
     }
 }
 
-fn parse_alpha(tok: &str) -> Option<u8> {
+fn parse_alpha(tok: &str, allow_none: bool) -> Option<u8> {
     let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
+    if allow_none && t.eq_ignore_ascii_case("none") {
         return Some(0);
     }
     if let Some(pct) = t.strip_suffix('%') {
-        let v: f32 = pct.trim().parse().ok()?;
+        let v: f32 = pct.parse().ok()?;
         v.is_finite().then(|| clamp_u8((v * 0.01) * U8_MAX_F32))
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then(|| clamp_u8(v * U8_MAX_F32))
-    } else {
+    } else if is_math_fn_call(t) {
         eval_number_or_pct_math(t, &CalcContext::default(), 1.0)
             .map(|v| clamp_u8(v * U8_MAX_F32))
+    } else {
+        None
     }
 }
 
-fn parse_rgb_channel(tok: &str) -> Option<u8> {
+fn parse_rgb_channel(tok: &str, allow_none: bool) -> Option<u8> {
     let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
+    if allow_none && t.eq_ignore_ascii_case("none") {
         return Some(0);
     }
     if let Some(pct) = t.strip_suffix('%') {
-        let v: f32 = pct.trim().parse().ok()?;
+        let v: f32 = pct.parse().ok()?;
         v.is_finite().then(|| clamp_u8((v * 0.01) * U8_MAX_F32))
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then(|| clamp_u8(v))
-    } else {
+    } else if is_math_fn_call(t) {
         eval_number_or_pct_math(t, &CalcContext::default(), U8_MAX_F32).map(clamp_u8)
+    } else {
+        None
     }
 }
 
-fn parse_rgb_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_rgb_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Rgb, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Rgb, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let comma_parts = split_top_level_commas(color_part);
-    let parts: Vec<&str> = if comma_parts.len() > 1 {
+    let is_comma = comma_parts.len() > 1;
+    let parts = if is_comma {
+        if slash_alpha.is_some() || (comma_parts.len() != 3 && comma_parts.len() != 4) {
+            return None;
+        }
         comma_parts
     } else {
-        split_top_level_ws(color_part)
+        let ws = split_top_level_ws(color_part.trim());
+        if ws.len() != 3 {
+            return None;
+        }
+        ws
     };
-    if parts.len() < 3 {
-        return None;
-    }
-    let r = parse_rgb_channel(parts[0])?;
-    let g = parse_rgb_channel(parts[1])?;
-    let b = parse_rgb_channel(parts[2])?;
+    let allow_none = !is_comma;
+    let r = parse_rgb_channel(parts[0], allow_none)?;
+    let g = parse_rgb_channel(parts[1], allow_none)?;
+    let b = parse_rgb_channel(parts[2], allow_none)?;
     let a = if let Some(sa) = slash_alpha {
-        parse_alpha(sa)?
+        parse_alpha(sa, true)?
     } else if let Some(a_str) = parts.get(3) {
-        parse_alpha(a_str)?
+        parse_alpha(a_str, false)?
     } else {
         u8::MAX
     };
@@ -210,48 +236,61 @@ fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
         .flatten()
 }
 
-pub(super) fn parse_hue_deg_unwrapped(tok: &str) -> Option<f32> {
+pub(super) fn parse_hue_deg_unwrapped(tok: &str, allow_none: bool) -> Option<f32> {
     let t = tok.trim();
+    if allow_none && t.eq_ignore_ascii_case("none") {
+        return Some(0.0);
+    }
     let deg = if let Some(v) = strip_suffix_ascii_ci(t, "deg") {
-        v.trim().parse::<f32>().ok()?
+        v.parse::<f32>().ok()?
     } else if let Some(v) = strip_suffix_ascii_ci(t, "turn") {
-        v.trim().parse::<f32>().ok()? * 360.0
+        v.parse::<f32>().ok()? * 360.0
     } else if let Some(v) = strip_suffix_ascii_ci(t, "rad") {
-        v.trim().parse::<f32>().ok()? * (180.0 / core::f32::consts::PI)
+        v.parse::<f32>().ok()? * (180.0 / core::f32::consts::PI)
     } else if let Some(v) = strip_suffix_ascii_ci(t, "grad") {
-        v.trim().parse::<f32>().ok()? * 0.9
+        v.parse::<f32>().ok()? * 0.9
+    } else if let Ok(v) = t.parse::<f32>() {
+        v
+    } else if is_math_fn_call(t) {
+        let cctx = CalcContext::default();
+        eval_angle_math_deg(t, &cctx).or_else(|| eval_pure_number_math(t, &cctx))?
     } else {
-        t.parse::<f32>().ok()?
+        return None;
     };
     deg.is_finite().then_some(deg)
 }
 
-fn parse_hue_deg(tok: &str) -> Option<f32> {
-    parse_hue_deg_unwrapped(tok).map(|d| d.rem_euclid(360.0))
+fn parse_hue_deg(tok: &str, allow_none: bool) -> Option<f32> {
+    parse_hue_deg_unwrapped(tok, allow_none).map(|d| d.rem_euclid(360.0))
 }
 
-fn parse_hsl_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_hsl_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Hsl, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Hsl, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let comma_parts = split_top_level_commas(color_part);
-    let parts: Vec<&str> = if comma_parts.len() > 1 {
+    let is_comma = comma_parts.len() > 1;
+    let parts = if is_comma {
+        if slash_alpha.is_some() || (comma_parts.len() != 3 && comma_parts.len() != 4) {
+            return None;
+        }
         comma_parts
     } else {
-        split_top_level_ws(color_part)
+        let ws = split_top_level_ws(color_part.trim());
+        if ws.len() != 3 {
+            return None;
+        }
+        ws
     };
-    if parts.len() < 3 {
-        return None;
-    }
-    let h = parse_hue_deg(parts[0])? / 360.0;
-    let s = parse_pct_or_num(parts[1], 100.0)?.clamp(0.0, 100.0) * 0.01;
-    let l = parse_pct_or_num(parts[2], 100.0)?.clamp(0.0, 100.0) * 0.01;
+    let allow_none = !is_comma;
+    let h = parse_hue_deg(parts[0], allow_none)? / 360.0;
+    let s = parse_pct_or_num(parts[1], 100.0, allow_none)?.clamp(0.0, 100.0) * 0.01;
+    let l = parse_pct_or_num(parts[2], 100.0, allow_none)?.clamp(0.0, 100.0) * 0.01;
     let a = if let Some(sa) = slash_alpha {
-        parse_alpha(sa)?
+        parse_alpha(sa, true)?
     } else if let Some(a_str) = parts.get(3) {
-        parse_alpha(a_str)?
+        parse_alpha(a_str, false)?
     } else {
         u8::MAX
     };
@@ -279,39 +318,39 @@ fn parse_hsl_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
     ))
 }
 
-fn parse_pct_or_num(tok: &str, pct_scale: f32) -> Option<f32> {
+fn parse_pct_or_num(tok: &str, pct_scale: f32, allow_none: bool) -> Option<f32> {
     let t = tok.trim();
-    if t.eq_ignore_ascii_case("none") {
+    if allow_none && t.eq_ignore_ascii_case("none") {
         return Some(0.0);
     }
     if let Some(p) = t.strip_suffix('%') {
-        p.trim()
-            .parse::<f32>()
+        p.parse::<f32>()
             .ok()
             .filter(|v| v.is_finite())
             .map(|v| v * 0.01 * pct_scale)
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then_some(v)
-    } else {
+    } else if is_math_fn_call(t) {
         eval_number_or_pct_math(t, &CalcContext::default(), pct_scale)
+    } else {
+        None
     }
 }
 
-fn parse_hwb_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_hwb_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Hwb, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Hwb, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 3 {
         return None;
     }
-    let h = parse_hue_deg(parts[0])?;
-    let w = parse_pct_or_num(parts[1], 1.0)?;
-    let b = parse_pct_or_num(parts[2], 1.0)?;
+    let h = parse_hue_deg(parts[0], true)?;
+    let w = parse_pct_or_num(parts[1], 100.0, true)? * 0.01;
+    let b = parse_pct_or_num(parts[2], 100.0, true)? * 0.01;
     let a = match slash_alpha {
-        Some(sa) => parse_alpha(sa)?,
+        Some(sa) => parse_alpha(sa, true)?,
         None => u8::MAX,
     };
     let [r, g, bl] = hwb_to_srgb(h, w, b);
@@ -323,94 +362,89 @@ fn parse_hwb_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
     ))
 }
 
-fn parse_lab_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_lab_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Lab, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Lab, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 3 {
         return None;
     }
-    let l = parse_pct_or_num(parts[0], 100.0)?;
-    let a_val = parse_pct_or_num(parts[1], 125.0)?;
-    let b_val = parse_pct_or_num(parts[2], 125.0)?;
-    let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
+    let l = parse_pct_or_num(parts[0], 100.0, true)?.clamp(0.0, 100.0);
+    let a_val = parse_pct_or_num(parts[1], 125.0, true)?;
+    let b_val = parse_pct_or_num(parts[2], 125.0, true)?;
+    let alpha = slash_alpha.map_or(Some(u8::MAX), |sa| parse_alpha(sa, true))?;
     let [lr, lg, lb] = lab_to_linear_srgb(l, a_val, b_val);
     Some(linear_to_rgba8(lr, lg, lb, alpha))
 }
 
-fn parse_lch_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_lch_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Lch, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Lch, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 3 {
         return None;
     }
-    let l = parse_pct_or_num(parts[0], 100.0)?;
-    let c = parse_pct_or_num(parts[1], 150.0)?.max(0.0);
-    let h_rad = parse_hue_deg(parts[2])?.to_radians();
-    let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
+    let l = parse_pct_or_num(parts[0], 100.0, true)?.clamp(0.0, 100.0);
+    let c = parse_pct_or_num(parts[1], 150.0, true)?.max(0.0);
+    let h_rad = parse_hue_deg(parts[2], true)?.to_radians();
+    let alpha = slash_alpha.map_or(Some(u8::MAX), |sa| parse_alpha(sa, true))?;
     let [lr, lg, lb] = lab_to_linear_srgb(l, c * h_rad.cos(), c * h_rad.sin());
     Some(linear_to_rgba8(lr, lg, lb, alpha))
 }
 
-fn parse_oklab_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_oklab_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Oklab, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Oklab, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 3 {
         return None;
     }
-    let l = parse_pct_or_num(parts[0], 1.0)?;
-    let a_val = parse_pct_or_num(parts[1], 0.4)?;
-    let b_val = parse_pct_or_num(parts[2], 0.4)?;
-    let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
+    let l = parse_pct_or_num(parts[0], 1.0, true)?.clamp(0.0, 1.0);
+    let a_val = parse_pct_or_num(parts[1], 0.4, true)?;
+    let b_val = parse_pct_or_num(parts[2], 0.4, true)?;
+    let alpha = slash_alpha.map_or(Some(u8::MAX), |sa| parse_alpha(sa, true))?;
     let [lr, lg, lb] = oklab_to_linear_srgb(l, a_val, b_val);
     Some(linear_to_rgba8(lr, lg, lb, alpha))
 }
 
-fn parse_oklch_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_oklch_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::Oklch, after_from, ctx);
+        return parse_relative_color(RelativeSpace::Oklch, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 3 {
         return None;
     }
-    let l_val = parse_pct_or_num(parts[0], 1.0)?;
-    let c_val = parse_pct_or_num(parts[1], 0.4)?.max(0.0);
-    let h_rad = parse_hue_deg(parts[2])?.to_radians();
-    let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
+    let l_val = parse_pct_or_num(parts[0], 1.0, true)?.clamp(0.0, 1.0);
+    let c_val = parse_pct_or_num(parts[1], 0.4, true)?.max(0.0);
+    let h_rad = parse_hue_deg(parts[2], true)?.to_radians();
+    let alpha = slash_alpha.map_or(Some(u8::MAX), |sa| parse_alpha(sa, true))?;
     let [lr, lg, lb] = oklab_to_linear_srgb(l_val, c_val * h_rad.cos(), c_val * h_rad.sin());
     Some(linear_to_rgba8(lr, lg, lb, alpha))
 }
 
-fn parse_color_fn_inner(inner: &str, ctx: ColorEvalContext) -> Option<Rgba8> {
+fn parse_color_fn_inner(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<Rgba8> {
     if let Some(after_from) = strip_from_prefix(inner) {
-        return parse_relative_color(RelativeSpace::ColorFn, after_from, ctx);
+        return parse_relative_color(RelativeSpace::ColorFn, after_from, ctx, depth);
     }
-    let (color_part, slash_alpha) =
-        split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
+    let (color_part, slash_alpha) = split_color_slash(inner)?;
     let parts = split_top_level_ws(color_part.trim());
     if parts.len() != 4 {
         return None;
     }
     let mut sbuf = [0u8; 16];
     let space = ascii_lower_buf(parts[0], &mut sbuf)?;
-    let c0 = parse_pct_or_num(parts[1], 1.0)?;
-    let c1 = parse_pct_or_num(parts[2], 1.0)?;
-    let c2 = parse_pct_or_num(parts[3], 1.0)?;
-    let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
+    let c0 = parse_pct_or_num(parts[1], 1.0, true)?;
+    let c1 = parse_pct_or_num(parts[2], 1.0, true)?;
+    let c2 = parse_pct_or_num(parts[3], 1.0, true)?;
+    let alpha = slash_alpha.map_or(Some(u8::MAX), |sa| parse_alpha(sa, true))?;
     convert_color_space_to_rgba(space, c0, c1, c2, alpha)
 }
 

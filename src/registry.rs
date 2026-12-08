@@ -73,6 +73,7 @@ pub enum GrammarId {
     DecorationLine = 45,
     ColorPair = 46,
     FontVariantNumeric = 47,
+    Translate = 48,
 }
 
 impl GrammarId {
@@ -128,6 +129,7 @@ impl GrammarId {
             45 => Self::DecorationLine,
             46 => Self::ColorPair,
             47 => Self::FontVariantNumeric,
+            48 => Self::Translate,
             _ => Self::Paint,
         }
     }
@@ -185,6 +187,8 @@ pub const SH_SEQUENCE: u8 = 15;
 pub const SH_ALL: u8 = 16;
 pub const SH_WHITE_SPACE: u8 = 17;
 pub const SH_TEXT_DECORATION: u8 = 18;
+pub const SH_BG_POSITION: u8 = 19;
+pub const SH_FONT_VARIANT: u8 = 20;
 
 /// Static shorthand descriptor (8 bytes in `.rodata`).
 #[repr(C)]

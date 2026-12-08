@@ -91,10 +91,17 @@ fn is_single_is_call(s: &str) -> bool {
     false
 }
 
-fn replace_unquoted_ampersand(branch: &str, wrapped_parent: &str) -> (String, bool) {
+fn replace_unquoted_ampersand(
+    branch: &str,
+    raw_parent: Option<&str>,
+    wrapped_parent: &str,
+) -> (String, bool) {
     let mut out = String::with_capacity(branch.len() + wrapped_parent.len());
     let mut found = false;
     let bytes = branch.as_bytes();
+    let parent_non_type = raw_parent.is_some_and(|p| {
+        matches!(p.as_bytes().first().copied(), Some(b'.' | b'#' | b':' | b'['))
+    });
     let mut in_quote: Option<u8> = None;
     let mut bracket = 0usize;
     let mut i = 0usize;
@@ -135,7 +142,25 @@ fn replace_unquoted_ampersand(branch: &str, wrapped_parent: &str) -> (String, bo
             }
             b'&' if bracket == 0 => {
                 found = true;
-                out.push_str(wrapped_parent);
+                let left_ok = i == 0
+                    || matches!(
+                        bytes[i - 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~' | b'(' | b','
+                    )
+                    || (parent_non_type && bytes[i - 1] != b'\\' && bytes[i - 1] != b'&');
+                let right_ok = i + 1 == bytes.len()
+                    || matches!(
+                        bytes[i + 1],
+                        b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~' | b')' | b',' | b'.' | b'#' | b':' | b'['
+                    );
+                if let Some(raw) = raw_parent
+                    && left_ok
+                    && right_ok
+                {
+                    out.push_str(raw);
+                } else {
+                    out.push_str(wrapped_parent);
+                }
                 i += 1;
             }
             _ => {
@@ -148,7 +173,7 @@ fn replace_unquoted_ampersand(branch: &str, wrapped_parent: &str) -> (String, bo
     (out, found)
 }
 
-fn contains_unquoted_ampersand(branch: &str) -> bool {
+pub(super) fn contains_unquoted_ampersand(branch: &str) -> bool {
     let bytes = branch.as_bytes();
     let mut in_quote: Option<u8> = None;
     let mut bracket = 0usize;
@@ -197,12 +222,9 @@ pub(super) fn resolve_nested_selector(parent_selector: &str, prelude: &str) -> S
             ParentComplexity::SimpleCompound => false,
         };
         if has_amp {
-            let replacement = if needs_wrap {
-                format!(":is({parent_trimmed})")
-            } else {
-                parent_trimmed.to_owned()
-            };
-            let (replaced, _) = replace_unquoted_ampersand(b, &replacement);
+            let wrapped = format!(":is({parent_trimmed})");
+            let raw_opt = (!needs_wrap).then_some(parent_trimmed);
+            let (replaced, _) = replace_unquoted_ampersand(b, raw_opt, &wrapped);
             resolved.push(replaced);
         } else if needs_wrap {
             resolved.push(format!(":is({parent_trimmed}) {b}"));
