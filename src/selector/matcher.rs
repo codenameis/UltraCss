@@ -1,0 +1,394 @@
+use super::bloom::AncestorBloom;
+use super::bytecode::{AttrOp, Combinator, CompoundView, Selector, SelectorPool, SimpleOp};
+use super::view::{DomDirectionality, ElementView, PseudoState};
+
+const MAX_HAS_VISIT: usize = 4096;
+
+/// Zero-allocation RFC 4647 §3.3.2 extended filtering matcher supporting comma-separated range lists
+/// and `*` wildcard subtags (ASCII case-insensitive).
+pub fn matches_rfc4647_extended(lang_tag: &str, range_list: &str) -> bool {
+    let tag_clean = lang_tag.trim();
+    if tag_clean.is_empty() {
+        return false;
+    }
+    range_list
+        .split(',')
+        .any(|r| match_single_rfc4647_range(tag_clean, r))
+}
+
+fn match_single_rfc4647_range(lang_tag: &str, raw_range: &str) -> bool {
+    let range = raw_range.trim().trim_matches('"').trim_matches('\'').trim();
+    if range.is_empty() {
+        return false;
+    }
+    if range == "*" {
+        return true;
+    }
+    let mut r_subs = range.split('-').filter(|s| !s.is_empty());
+    let mut t_subs = lang_tag.split('-').filter(|s| !s.is_empty());
+    let Some(r0) = r_subs.next() else {
+        return false;
+    };
+    let Some(t0) = t_subs.next() else {
+        return false;
+    };
+    let mut t_exhausted = false;
+    if r0 != "*" {
+        if !r0.eq_ignore_ascii_case(t0) {
+            return false;
+        }
+    } else if let Some(next_r) = r_subs.next() {
+        if !advance_until_subtag(next_r, Some(t0), &mut t_subs) {
+            return false;
+        }
+        t_exhausted = true;
+    }
+    let _ = t_exhausted;
+    for r_sub in r_subs {
+        if r_sub == "*" {
+            continue;
+        }
+        if !advance_until_subtag(r_sub, None, &mut t_subs) {
+            return false;
+        }
+    }
+    true
+}
+
+fn advance_until_subtag<'a>(
+    target: &str,
+    first_opt: Option<&'a str>,
+    iter: &mut impl Iterator<Item = &'a str>,
+) -> bool {
+    if target == "*" {
+        return true;
+    }
+    if let Some(first) = first_opt {
+        if first.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        if first.len() == 1 {
+            return false;
+        }
+    }
+    for ts in iter.by_ref() {
+        if ts.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        // RFC 4647 §3.3.2 step 3c: stop before crossing a single-char extension singleton
+        if ts.len() == 1 {
+            return false;
+        }
+    }
+    false
+}
+
+/// Evaluates whether a compiled [`Selector`] matches `elem` using 128-bit Bloom pre-filtering
+/// and right-to-left bytecode execution inside `pool`.
+#[inline]
+pub fn matches_selector<'a, E: ElementView<'a>>(
+    pool: &SelectorPool,
+    selector: &Selector,
+    elem: E,
+    bloom: AncestorBloom,
+) -> bool {
+    if !selector.valid || !bloom.might_contain(selector.required_bloom) {
+        return false;
+    }
+    matches_words_rtl(pool, pool.selector_words(selector), elem)
+}
+
+fn matches_words_rtl<'a, E: ElementView<'a>>(
+    pool: &SelectorPool,
+    words: &[u32],
+    elem: E,
+) -> bool {
+    let Some(&hdr) = words.first() else {
+        return false;
+    };
+    let comb = Combinator::from_u8((hdr & 0xFF) as u8);
+    let total = ((hdr >> 16) as usize).max(1).min(words.len());
+    let parts_words = words.get(1..total).unwrap_or(&[]);
+    let comp = CompoundView {
+        pool,
+        combinator_to_left: comb,
+        parts_words,
+    };
+    if !matches_compound(pool, comp, elem) {
+        return false;
+    }
+    let rest = words.get(total..).unwrap_or(&[]);
+    if rest.is_empty() {
+        return true;
+    }
+    match comb {
+        Combinator::None => true,
+        Combinator::Child => elem.parent().is_some_and(|p| matches_words_rtl(pool, rest, p)),
+        Combinator::Descendant => {
+            let mut cur = elem.parent();
+            while let Some(p) = cur {
+                if matches_words_rtl(pool, rest, p) {
+                    return true;
+                }
+                cur = p.parent();
+            }
+            false
+        }
+        Combinator::NextSibling => elem
+            .prev_sibling()
+            .is_some_and(|s| matches_words_rtl(pool, rest, s)),
+        Combinator::SubsequentSibling => {
+            let mut cur = elem.prev_sibling();
+            while let Some(s) = cur {
+                if matches_words_rtl(pool, rest, s) {
+                    return true;
+                }
+                cur = s.prev_sibling();
+            }
+            false
+        }
+    }
+}
+
+fn matches_compound<'a, E: ElementView<'a>>(
+    pool: &SelectorPool,
+    comp: CompoundView<'_>,
+    elem: E,
+) -> bool {
+    for part in comp.iter_parts() {
+        let ok = match part {
+            SimpleOp::Universal => true,
+            SimpleOp::Tag(a) => elem.tag_atom() == a,
+            SimpleOp::Id(a) => elem.id_atom() == a,
+            SimpleOp::Class(a) => elem.class_atoms().contains(&a),
+            SimpleOp::PseudoFlag(flag) => elem.pseudo_state().has(flag),
+            SimpleOp::Root | SimpleOp::Host => elem.is_root(),
+            SimpleOp::Empty => elem.is_empty(),
+            SimpleOp::FirstChild => elem.child_index() == 1,
+            SimpleOp::LastChild => elem.child_index() == elem.sibling_count(),
+            SimpleOp::OnlyChild => elem.sibling_count() == 1,
+            SimpleOp::FirstOfType => elem.type_index() == 1,
+            SimpleOp::LastOfType => elem.type_index() == elem.type_sibling_count(),
+            SimpleOp::OnlyOfType => elem.type_sibling_count() == 1,
+            SimpleOp::NthChild { a, b, from_end } => {
+                match_an_plus_b(elem.child_index(), elem.sibling_count(), a, b, from_end)
+            }
+            SimpleOp::NthOfType { a, b, from_end } => {
+                match_an_plus_b(elem.type_index(), elem.type_sibling_count(), a, b, from_end)
+            }
+            SimpleOp::Enabled => {
+                elem.pseudo_state().has(PseudoState::ENABLED)
+                    && !elem.pseudo_state().has(PseudoState::DISABLED)
+            }
+            SimpleOp::Link => {
+                elem.pseudo_state().has(PseudoState::LINK)
+                    && !elem.pseudo_state().has(PseudoState::VISITED)
+            }
+            SimpleOp::AnyLink => elem.pseudo_state().has(PseudoState::LINK),
+            SimpleOp::Visited => elem.pseudo_state().has(PseudoState::VISITED),
+            SimpleOp::Dir(want_rtl) => {
+                (elem.directionality() == DomDirectionality::Rtl) == want_rtl
+            }
+            SimpleOp::Lang(target_list) => {
+                let mut cur = Some(elem);
+                let mut found = false;
+                let mut steps = 0usize;
+                while let Some(node) = cur
+                    && steps < 65_536
+                {
+                    if let Some(actual) = node.lang() {
+                        found = matches_rfc4647_extended(actual, target_list);
+                        break;
+                    }
+                    cur = node.parent();
+                    steps += 1;
+                }
+                found
+            }
+            SimpleOp::Has(list) => list
+                .iter()
+                .any(|s| s.valid && matches_has_selector(pool, s, elem)),
+            SimpleOp::Attr {
+                name,
+                op,
+                value,
+                case_insensitive,
+            } => match elem.attr_value(name) {
+                None => false,
+                Some(actual) => match_attr(op, actual, value, case_insensitive),
+            },
+            SimpleOp::Is(list) | SimpleOp::Where(list) => list
+                .iter()
+                .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), elem)),
+            SimpleOp::Not(list) => !list
+                .iter()
+                .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), elem)),
+            SimpleOp::Unsupported => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_an_plus_b(index: usize, count: usize, a: i32, b: i32, from_end: bool) -> bool {
+    let idx_usize = if from_end {
+        count.saturating_sub(index).saturating_add(1)
+    } else {
+        index
+    };
+    match i32::try_from(idx_usize) {
+        Ok(idx) if idx > 0 => match (a, idx.checked_sub(b)) {
+            (0, _) => idx == b,
+            (_, None) => false,
+            (_, Some(0)) => true,
+            (a_val, Some(diff)) => {
+                if (diff > 0) != (a_val > 0) {
+                    false
+                } else if a_val == -1 {
+                    true
+                } else {
+                    diff.checked_rem(a_val) == Some(0)
+                }
+            }
+        },
+        _ => false,
+    }
+}
+
+fn matches_has_selector<'a, E: ElementView<'a>>(
+    pool: &SelectorPool,
+    sel: &Selector,
+    anchor: E,
+) -> bool {
+    let words = pool.selector_words(sel);
+    if words.is_empty() {
+        return false;
+    }
+    let anchor_id = anchor.node_id();
+    let leftmost = sel.leftmost_combinator;
+    let check_candidate = |cand: E| -> bool {
+        if matches_words_rtl(pool, words, cand) {
+            if sel.compound_count == 1 {
+                return true;
+            }
+            let mut cur = cand.parent();
+            while let Some(p) = cur {
+                if p.node_id() == anchor_id {
+                    return true;
+                }
+                cur = p.parent();
+            }
+            return matches!(leftmost, Combinator::NextSibling | Combinator::SubsequentSibling);
+        }
+        false
+    };
+
+    match leftmost {
+        Combinator::NextSibling => {
+            if sel.compound_count == 1 {
+                return anchor.next_sibling().is_some_and(check_candidate);
+            }
+            let mut stack = Vec::new();
+            if let Some(ns) = anchor.next_sibling() {
+                stack.push(ns);
+            }
+            scan_has_stack(&mut stack, check_candidate, true)
+        }
+        Combinator::SubsequentSibling => {
+            let mut stack = Vec::new();
+            let mut sib = anchor.next_sibling();
+            while let Some(s) = sib {
+                stack.push(s);
+                sib = s.next_sibling();
+            }
+            scan_has_stack(&mut stack, check_candidate, sel.compound_count > 1)
+        }
+        Combinator::Child => {
+            let mut child = anchor.first_child();
+            while let Some(c) = child {
+                if check_candidate(c) {
+                    return true;
+                }
+                child = c.next_sibling();
+            }
+            false
+        }
+        Combinator::Descendant | Combinator::None => {
+            let mut stack = Vec::new();
+            let mut child = anchor.first_child();
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.next_sibling();
+            }
+            scan_has_stack(&mut stack, check_candidate, true)
+        }
+    }
+}
+
+fn scan_has_stack<'a, E: ElementView<'a>>(
+    stack: &mut Vec<E>,
+    check_candidate: impl Fn(E) -> bool,
+    descend: bool,
+) -> bool {
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited >= MAX_HAS_VISIT {
+            break;
+        }
+        visited += 1;
+        if check_candidate(node) {
+            return true;
+        }
+        if descend {
+            let mut child = node.first_child();
+            while let Some(c) = child {
+                stack.push(c);
+                child = c.next_sibling();
+            }
+        }
+    }
+    false
+}
+
+fn match_attr(op: AttrOp, actual: &str, expected: &str, ci: bool) -> bool {
+    let eq = |a: &str, b: &str| {
+        if ci {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    match op {
+        AttrOp::Exists => true,
+        AttrOp::Equals => eq(actual, expected),
+        AttrOp::Includes => !expected.is_empty() && actual.split_whitespace().any(|w| eq(w, expected)),
+        AttrOp::DashMatch => {
+            eq(actual, expected)
+                || actual.get(..expected.len()).is_some_and(|prefix| {
+                    eq(prefix, expected) && actual.as_bytes().get(expected.len()) == Some(&b'-')
+                })
+        }
+        AttrOp::Prefix => {
+            !expected.is_empty() && actual.get(..expected.len()).is_some_and(|p| eq(p, expected))
+        }
+        AttrOp::Suffix => {
+            !expected.is_empty()
+                && actual
+                    .len()
+                    .checked_sub(expected.len())
+                    .and_then(|start| actual.get(start..))
+                    .is_some_and(|s| eq(s, expected))
+        }
+        AttrOp::Substring => {
+            if expected.is_empty() {
+                false
+            } else if ci {
+                actual.to_ascii_lowercase().contains(&expected.to_ascii_lowercase())
+            } else {
+                actual.contains(expected)
+            }
+        }
+    }
+}

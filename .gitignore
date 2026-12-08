@@ -1,0 +1,20 @@
+# Build & lock artifacts
+/target/
+Cargo.lock
+*.wasm
+*.pdb
+*.profraw
+*.profdata
+
+# Test programs, benchmarks & examples (keep repository pure library crate only)
+/tests/
+/benches/
+/examples/
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,366 @@
+use crate::selector::{
+    Combinator, PseudoState, Selector, SelectorPool, SimpleOp, is_host_local_atom,
+};
+
+pub(crate) const INV_DESC_CLASS: u16 = 1 << 0;
+pub(crate) const INV_DESC_ATTR: u16 = 1 << 1;
+pub(crate) const INV_DESC_ID: u16 = 1 << 2;
+pub(crate) const INV_DESC_TAG: u16 = 1 << 3;
+pub(crate) const INV_SIB_NEXT_CLASS: u16 = 1 << 4;
+pub(crate) const INV_SIB_NEXT_ATTR: u16 = 1 << 5;
+pub(crate) const INV_SIB_SUBSEQ_CLASS: u16 = 1 << 6;
+pub(crate) const INV_SIB_SUBSEQ_ATTR: u16 = 1 << 7;
+pub(crate) const INV_HAS_ANCESTOR: u16 = 1 << 8;
+pub(crate) const INV_HAS_PREV_NEXT: u16 = 1 << 9;
+pub(crate) const INV_HAS_PREV_ALL: u16 = 1 << 10;
+pub(crate) const INV_SIB_NEXT_DESC: u16 = 1 << 11;
+pub(crate) const INV_SIB_SUBSEQ_DESC: u16 = 1 << 12;
+pub(crate) const INV_HAS_ANCESTOR_PREV_NEXT: u16 = 1 << 13;
+pub(crate) const INV_HAS_ANCESTOR_PREV_ALL: u16 = 1 << 14;
+
+pub(crate) const INV_DESC_ALL_MASK: u16 =
+    INV_DESC_CLASS | INV_DESC_ATTR | INV_DESC_ID | INV_DESC_TAG;
+pub(crate) const INV_SIB_NEXT_ALL_MASK: u16 =
+    INV_SIB_NEXT_CLASS | INV_SIB_NEXT_ATTR | INV_SIB_NEXT_DESC;
+pub(crate) const INV_SIB_SUBSEQ_ALL_MASK: u16 =
+    INV_SIB_SUBSEQ_CLASS | INV_SIB_SUBSEQ_ATTR | INV_SIB_SUBSEQ_DESC;
+
+/// Zero-`HashMap` O(1) per-atom selector dependency bitmask for precision incremental invalidation.
+#[derive(Clone, Debug, Default)]
+pub struct InvalidationMap {
+    atom_flags: Vec<u16>,
+    pub descendant_pseudos: u16,
+    pub descendant_universal: bool,
+    pub descendant_lang: bool,
+    pub descendant_dir: bool,
+    pub sibling_next_pseudos: u16,
+    pub sibling_subseq_pseudos: u16,
+    pub sibling_next_desc_pseudos: u16,
+    pub sibling_subseq_desc_pseudos: u16,
+    pub has_pseudos: u16,
+    pub has_any_has_prev_next: bool,
+    pub has_any_has_prev_all: bool,
+    pub has_any_has_ancestor: bool,
+    pub has_any_has_ancestor_prev_next: bool,
+    pub has_any_has_ancestor_prev_all: bool,
+    pub has_any_next_sib_desc: bool,
+    pub has_any_subseq_sib_desc: bool,
+    pub(crate) any_descendant_non_pseudo: bool,
+    pub(crate) any_next_sibling: bool,
+    pub(crate) any_subseq_sibling: bool,
+}
+
+/// Backwards-compatible alias while transitioning tests to [`InvalidationMap`].
+pub type InvalidationIndex = InvalidationMap;
+
+impl InvalidationMap {
+    #[inline]
+    pub fn atom_flags(&self, atom: u32) -> u16 {
+        if is_host_local_atom(atom) {
+            return 0;
+        }
+        self.atom_flags.get(atom as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn has_any_descendant_non_pseudo(&self) -> bool {
+        self.any_descendant_non_pseudo
+    }
+
+    #[inline]
+    fn add_atom_flag(&mut self, atom: u32, bit: u16) {
+        if atom == 0 || is_host_local_atom(atom) {
+            return;
+        }
+        let idx = atom as usize;
+        if idx >= self.atom_flags.len() {
+            self.atom_flags.resize(idx + 1, 0);
+        }
+        self.atom_flags[idx] |= bit;
+    }
+
+    pub fn record_selector(&mut self, sel: &Selector, pool: &SelectorPool) {
+        if !sel.valid {
+            return;
+        }
+        let mut prev_comb = Combinator::None;
+        let mut saw_desc_or_child_to_right = false;
+        for (idx, comp) in pool.iter_compounds(sel).enumerate() {
+            for part in comp.iter_parts() {
+                self.scan_lang_dir_deps(part, pool);
+            }
+            if idx == 0 {
+                for part in comp.iter_parts() {
+                    self.scan_subject_has_or_nested(part, pool);
+                }
+            } else {
+                match prev_comb {
+                    Combinator::Descendant | Combinator::Child => {
+                        saw_desc_or_child_to_right = true;
+                        self.record_compound_descendant(comp.parts_words, pool);
+                    }
+                    Combinator::NextSibling => {
+                        self.any_next_sibling = true;
+                        self.has_any_next_sib_desc |= saw_desc_or_child_to_right;
+                        self.record_compound_sibling(
+                            comp.parts_words,
+                            pool,
+                            false,
+                            saw_desc_or_child_to_right,
+                        );
+                    }
+                    Combinator::SubsequentSibling => {
+                        self.any_subseq_sibling = true;
+                        self.has_any_subseq_sib_desc |= saw_desc_or_child_to_right;
+                        self.record_compound_sibling(
+                            comp.parts_words,
+                            pool,
+                            true,
+                            saw_desc_or_child_to_right,
+                        );
+                    }
+                    Combinator::None => {}
+                }
+            }
+            prev_comb = comp.combinator_to_left;
+        }
+    }
+
+    fn scan_lang_dir_deps(&mut self, part: SimpleOp<'_>, pool: &SelectorPool) {
+        match part {
+            SimpleOp::Lang(_) => self.descendant_lang = true,
+            SimpleOp::Dir(_) => self.descendant_dir = true,
+            SimpleOp::Is(inner)
+            | SimpleOp::Where(inner)
+            | SimpleOp::Not(inner)
+            | SimpleOp::Has(inner) => {
+                for sub in inner {
+                    if sub.valid {
+                        for comp in pool.iter_compounds(sub) {
+                            for sp in comp.iter_parts() {
+                                self.scan_lang_dir_deps(sp, pool);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_subject_has_or_nested(&mut self, part: SimpleOp<'_>, pool: &SelectorPool) {
+        match part {
+            SimpleOp::Has(inner) => self.record_has_list(inner, pool),
+            SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
+                for sub in inner {
+                    self.record_selector(sub, pool);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_has_list(&mut self, inner: &[Selector], pool: &SelectorPool) {
+        for sub in inner {
+            if !sub.valid {
+                continue;
+            }
+            let mut inner_has_subseq = false;
+            let mut inner_has_next = false;
+            for (c_idx, comp) in pool.iter_compounds(sub).enumerate() {
+                if c_idx > 0 {
+                    match comp.combinator_to_left {
+                        Combinator::SubsequentSibling => inner_has_subseq = true,
+                        Combinator::NextSibling => inner_has_next = true,
+                        _ => {}
+                    }
+                }
+            }
+            let (flag, is_sib_all, is_sib_next, is_anc, is_anc_prev_all, is_anc_prev_next) =
+                match sub.leftmost_combinator {
+                    Combinator::SubsequentSibling => {
+                        let anc = if sub.compound_count > 1 {
+                            INV_HAS_ANCESTOR | INV_HAS_ANCESTOR_PREV_ALL
+                        } else {
+                            0
+                        };
+                        (
+                            INV_HAS_PREV_ALL | anc,
+                            true,
+                            false,
+                            sub.compound_count > 1,
+                            sub.compound_count > 1,
+                            false,
+                        )
+                    }
+                    Combinator::NextSibling => {
+                        let anc = if sub.compound_count > 1 {
+                            INV_HAS_ANCESTOR | INV_HAS_ANCESTOR_PREV_NEXT
+                        } else {
+                            0
+                        };
+                        (
+                            INV_HAS_PREV_NEXT | anc,
+                            false,
+                            true,
+                            sub.compound_count > 1,
+                            false,
+                            sub.compound_count > 1,
+                        )
+                    }
+                    _ => {
+                        let extra_prev_all = if inner_has_subseq {
+                            INV_HAS_ANCESTOR_PREV_ALL
+                        } else {
+                            0
+                        };
+                        let extra_prev_next = if inner_has_next {
+                            INV_HAS_ANCESTOR_PREV_NEXT
+                        } else {
+                            0
+                        };
+                        (
+                            INV_HAS_ANCESTOR | extra_prev_all | extra_prev_next,
+                            false,
+                            false,
+                            true,
+                            inner_has_subseq,
+                            inner_has_next,
+                        )
+                    }
+                };
+            self.has_any_has_prev_all |= is_sib_all;
+            self.has_any_has_prev_next |= is_sib_next;
+            self.has_any_has_ancestor |= is_anc;
+            self.has_any_has_ancestor_prev_all |= is_anc_prev_all;
+            self.has_any_has_ancestor_prev_next |= is_anc_prev_next;
+
+            for comp in pool.iter_compounds(sub) {
+                for sp in comp.iter_parts() {
+                    self.record_has_part(sp, flag, pool);
+                }
+            }
+        }
+    }
+
+    fn record_has_part(&mut self, part: SimpleOp<'_>, has_flag: u16, pool: &SelectorPool) {
+        match part {
+            SimpleOp::Class(a) | SimpleOp::Id(a) | SimpleOp::Tag(a) => {
+                self.add_atom_flag(a, has_flag);
+            }
+            SimpleOp::Attr { name, .. } => self.add_atom_flag(name, has_flag),
+            SimpleOp::PseudoFlag(mask) => self.has_pseudos |= mask,
+            SimpleOp::Dir(_) => self.has_pseudos |= PseudoState::RTL,
+            SimpleOp::Is(inner)
+            | SimpleOp::Where(inner)
+            | SimpleOp::Not(inner)
+            | SimpleOp::Has(inner) => {
+                for sub in inner {
+                    if sub.valid {
+                        for comp in pool.iter_compounds(sub) {
+                            for sp in comp.iter_parts() {
+                                self.record_has_part(sp, has_flag, pool);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_compound_descendant(&mut self, parts_words: &[u32], pool: &SelectorPool) {
+        let mut pos = 0usize;
+        while let Some((part, step)) = pool.decode_op(parts_words, pos) {
+            pos += step;
+            match part {
+                SimpleOp::Universal | SimpleOp::Root | SimpleOp::Host => {
+                    self.descendant_universal = true;
+                    self.any_descendant_non_pseudo = true;
+                }
+                SimpleOp::Class(a) => {
+                    self.add_atom_flag(a, INV_DESC_CLASS);
+                    self.any_descendant_non_pseudo = true;
+                }
+                SimpleOp::Attr { name, .. } => {
+                    self.add_atom_flag(name, INV_DESC_ATTR);
+                    self.any_descendant_non_pseudo = true;
+                }
+                SimpleOp::Tag(a) => {
+                    self.add_atom_flag(a, INV_DESC_TAG);
+                    self.any_descendant_non_pseudo = true;
+                }
+                SimpleOp::Id(a) => {
+                    self.add_atom_flag(a, INV_DESC_ID);
+                    self.any_descendant_non_pseudo = true;
+                }
+                SimpleOp::PseudoFlag(mask) => self.descendant_pseudos |= mask,
+                SimpleOp::Lang(_) => self.descendant_lang = true,
+                SimpleOp::Dir(_) => {
+                    self.descendant_dir = true;
+                    self.descendant_pseudos |= PseudoState::RTL;
+                }
+                SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
+                    for sub in inner {
+                        for comp in pool.iter_compounds(sub) {
+                            self.record_compound_descendant(comp.parts_words, pool);
+                        }
+                    }
+                }
+                SimpleOp::Has(inner) => self.record_has_list(inner, pool),
+                _ => {}
+            }
+        }
+    }
+
+    fn record_compound_sibling(
+        &mut self,
+        parts_words: &[u32],
+        pool: &SelectorPool,
+        subsequent: bool,
+        with_descendant: bool,
+    ) {
+        let (cls_bit, attr_bit) = if subsequent {
+            let extra = if with_descendant { INV_SIB_SUBSEQ_DESC } else { 0 };
+            (INV_SIB_SUBSEQ_CLASS | extra, INV_SIB_SUBSEQ_ATTR | extra)
+        } else {
+            let extra = if with_descendant { INV_SIB_NEXT_DESC } else { 0 };
+            (INV_SIB_NEXT_CLASS | extra, INV_SIB_NEXT_ATTR | extra)
+        };
+        let mut pos = 0usize;
+        while let Some((part, step)) = pool.decode_op(parts_words, pos) {
+            pos += step;
+            match part {
+                SimpleOp::Class(a) => self.add_atom_flag(a, cls_bit),
+                SimpleOp::Attr { name, .. } => self.add_atom_flag(name, attr_bit),
+                SimpleOp::Id(a) | SimpleOp::Tag(a) => self.add_atom_flag(a, cls_bit),
+                SimpleOp::PseudoFlag(mask) => {
+                    if subsequent {
+                        self.sibling_subseq_pseudos |= mask;
+                        if with_descendant {
+                            self.sibling_subseq_desc_pseudos |= mask;
+                        }
+                    } else {
+                        self.sibling_next_pseudos |= mask;
+                        if with_descendant {
+                            self.sibling_next_desc_pseudos |= mask;
+                        }
+                    }
+                }
+                SimpleOp::Is(inner) | SimpleOp::Where(inner) | SimpleOp::Not(inner) => {
+                    for sub in inner {
+                        for comp in pool.iter_compounds(sub) {
+                            self.record_compound_sibling(
+                                comp.parts_words,
+                                pool,
+                                subsequent,
+                                with_descendant,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
