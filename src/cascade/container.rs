@@ -7,11 +7,11 @@ use crate::registry::{
     keyword_str,
 };
 use crate::selector::{ContainerSize, ElementView};
-use crate::tokenizer::utf8_char_len;
+use crate::tokenizer::{ascii_lower_buf, utf8_char_len};
 use crate::values::{ComputedValue, split_number_unit, split_top_level_comma};
 
 use super::apply_values::{extract_font_size, extract_line_height_px};
-use super::container_index::{CONTAINER_BITSET_WORDS, CONTAINER_INDEX_LIMIT};
+use super::container_index::{CONTAINER_BITSET_WORDS, CONTAINER_INDEX_LIMIT, ContainerIntervalIndex};
 
 const ASPECT_EPSILON: f32 = 1e-3;
 const EQ_LEN_EPSILON: f32 = 0.5;
@@ -187,7 +187,8 @@ fn eval_atom_expr(raw: &str, ctx: &ContainerCtx) -> TriBool {
         return eval_range_feature(s, ctx);
     }
     let dims = resolve_physical_and_logical_dims(ctx);
-    match s.to_ascii_lowercase().as_str() {
+    let mut sbuf = [0u8; 16];
+    match ascii_lower_buf(s, &mut sbuf).unwrap_or("") {
         "width" => dims.width.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
         "height" => dims.height.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
         "inline-size" => dims.inline.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
@@ -202,28 +203,35 @@ const fn bool_to_tri(b: bool) -> TriBool {
 }
 
 fn eval_colon_feature(feat_raw: &str, val_raw: &str, ctx: &ContainerCtx) -> TriBool {
-    let feat = feat_raw.to_ascii_lowercase();
-    let val = val_raw.to_ascii_lowercase();
+    let mut fbuf = [0u8; 24];
+    let Some(feat) = ascii_lower_buf(feat_raw, &mut fbuf) else {
+        return TriBool::Unknown;
+    };
+    let val = val_raw.trim();
     let dims = resolve_physical_and_logical_dims(ctx);
-    match feat.as_str() {
-        "min-width" => cmp_opt(dims.width, parse_len_px(&val, &ctx.calc), CmpOp::Ge),
-        "max-width" => cmp_opt(dims.width, parse_len_px(&val, &ctx.calc), CmpOp::Le),
-        "width" => cmp_opt(dims.width, parse_len_px(&val, &ctx.calc), CmpOp::Eq),
-        "min-height" => cmp_opt(dims.height, parse_len_px(&val, &ctx.calc), CmpOp::Ge),
-        "max-height" => cmp_opt(dims.height, parse_len_px(&val, &ctx.calc), CmpOp::Le),
-        "height" => cmp_opt(dims.height, parse_len_px(&val, &ctx.calc), CmpOp::Eq),
-        "min-inline-size" => cmp_opt(dims.inline, parse_len_px(&val, &ctx.calc), CmpOp::Ge),
-        "max-inline-size" => cmp_opt(dims.inline, parse_len_px(&val, &ctx.calc), CmpOp::Le),
-        "inline-size" => cmp_opt(dims.inline, parse_len_px(&val, &ctx.calc), CmpOp::Eq),
-        "min-block-size" => cmp_opt(dims.block, parse_len_px(&val, &ctx.calc), CmpOp::Ge),
-        "max-block-size" => cmp_opt(dims.block, parse_len_px(&val, &ctx.calc), CmpOp::Le),
-        "block-size" => cmp_opt(dims.block, parse_len_px(&val, &ctx.calc), CmpOp::Eq),
+    match feat {
+        "min-width" => cmp_opt(dims.width, parse_len_px(val, &ctx.calc), CmpOp::Ge),
+        "max-width" => cmp_opt(dims.width, parse_len_px(val, &ctx.calc), CmpOp::Le),
+        "width" => cmp_opt(dims.width, parse_len_px(val, &ctx.calc), CmpOp::Eq),
+        "min-height" => cmp_opt(dims.height, parse_len_px(val, &ctx.calc), CmpOp::Ge),
+        "max-height" => cmp_opt(dims.height, parse_len_px(val, &ctx.calc), CmpOp::Le),
+        "height" => cmp_opt(dims.height, parse_len_px(val, &ctx.calc), CmpOp::Eq),
+        "min-inline-size" => cmp_opt(dims.inline, parse_len_px(val, &ctx.calc), CmpOp::Ge),
+        "max-inline-size" => cmp_opt(dims.inline, parse_len_px(val, &ctx.calc), CmpOp::Le),
+        "inline-size" => cmp_opt(dims.inline, parse_len_px(val, &ctx.calc), CmpOp::Eq),
+        "min-block-size" => cmp_opt(dims.block, parse_len_px(val, &ctx.calc), CmpOp::Ge),
+        "max-block-size" => cmp_opt(dims.block, parse_len_px(val, &ctx.calc), CmpOp::Le),
+        "block-size" => cmp_opt(dims.block, parse_len_px(val, &ctx.calc), CmpOp::Eq),
         "orientation" => match (dims.width, dims.height) {
-            (Some(w), Some(h)) => match val.as_str() {
-                "portrait" => bool_to_tri(h >= w),
-                "landscape" => bool_to_tri(w > h),
-                _ => TriBool::Unknown,
-            },
+            (Some(w), Some(h)) => {
+                if val.eq_ignore_ascii_case("portrait") {
+                    bool_to_tri(h >= w)
+                } else if val.eq_ignore_ascii_case("landscape") {
+                    bool_to_tri(w > h)
+                } else {
+                    TriBool::Unknown
+                }
+            }
             _ => TriBool::Unknown,
         },
         "aspect-ratio" | "min-aspect-ratio" | "max-aspect-ratio" => {
@@ -231,8 +239,8 @@ fn eval_colon_feature(feat_raw: &str, val_raw: &str, ctx: &ContainerCtx) -> TriB
                 (Some(w), Some(h)) if h > ASPECT_DIV_MIN => Some(w / h),
                 _ => None,
             };
-            let target = parse_aspect(&val);
-            let op = match feat.as_str() {
+            let target = parse_aspect(val);
+            let op = match feat {
                 "min-aspect-ratio" => CmpOp::Ge,
                 "max-aspect-ratio" => CmpOp::Le,
                 _ => CmpOp::Eq,
@@ -340,7 +348,8 @@ fn eval_range_feature(expr: &str, ctx: &ContainerCtx) -> TriBool {
 }
 
 fn resolve_feat(name: &str, dims: &ContainerDims) -> Option<Option<f32>> {
-    match name.to_ascii_lowercase().as_str() {
+    let mut nbuf = [0u8; 16];
+    match ascii_lower_buf(name, &mut nbuf).unwrap_or("") {
         "width" => Some(dims.width),
         "height" => Some(dims.height),
         "inline-size" => Some(dims.inline),
@@ -354,7 +363,8 @@ fn resolve_feat(name: &str, dims: &ContainerDims) -> Option<Option<f32>> {
 }
 
 fn resolve_bound(feat: &str, val: &str, calc: &CalcContext) -> Option<f32> {
-    match feat.to_ascii_lowercase().as_str() {
+    let mut fbuf = [0u8; 16];
+    match ascii_lower_buf(feat, &mut fbuf).unwrap_or("") {
         "width" | "height" | "inline-size" | "block-size" => parse_len_px(val, calc),
         "aspect-ratio" => parse_aspect(val),
         _ => None,
@@ -424,6 +434,7 @@ fn ancestor_container_has_name(
 pub(crate) fn resolve_element_container_state_into<'a, E: ElementView<'a>>(
     elem: E,
     sheet: &Stylesheet,
+    c_index: &ContainerIntervalIndex,
     arena: &StyleArena,
     root_font_px: f32,
     viewport_w: f32,
@@ -515,11 +526,11 @@ pub(crate) fn resolve_element_container_state_into<'a, E: ElementView<'a>>(
 
     let mut active_masks = [0u64; CONTAINER_BITSET_WORDS];
     let has_overflow_rules = c_rules.len() > CONTAINER_INDEX_LIMIT;
-    if sheet.container_index.has_indexed {
+    if c_index.has_indexed {
         let first_dims = resolve_physical_and_logical_dims(&ancestors_out[0].0);
-        sheet.container_index.eval_into(first_dims, &mut active_masks);
+        c_index.eval_into(first_dims, &mut active_masks);
     }
-    for &c_idx_u16 in &sheet.container_index.fallback_indices {
+    for &c_idx_u16 in &c_index.fallback_indices {
         let c_idx = c_idx_u16 as usize;
         if c_idx >= CONTAINER_INDEX_LIMIT {
             continue;

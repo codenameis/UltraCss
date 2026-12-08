@@ -84,6 +84,13 @@ impl MediaEnv {
 const INLINE_MEDIA_WORDS: usize = 4;
 const INLINE_MEDIA_CAP: usize = INLINE_MEDIA_WORDS * 64;
 
+/// Single `@media` query entry optionally chained to an enclosing `@media` parent for AND composition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaQueryEntry {
+    pub query: String,
+    pub parent: Option<u16>,
+}
+
 /// Pre-evaluated per-query truth table for O(1) `@media` checks inside a cascade pass.
 /// Stores up to 256 media queries inline with zero heap allocations.
 #[derive(Clone, Debug, Default)]
@@ -97,28 +104,50 @@ impl MediaActiveMask {
     /// Evaluates every stored media query string once against `env`.
     pub fn evaluate(queries: &[String], env: &MediaEnv) -> Self {
         let len = queries.len();
-        let mut inline_bits = [0u64; INLINE_MEDIA_WORDS];
+        let mut mask = Self::with_len(len);
+        for (i, q) in queries.iter().enumerate() {
+            if eval_media_query(q, env) {
+                mask.set_bit(i);
+            }
+        }
+        mask
+    }
+
+    /// Evaluates chained [`MediaQueryEntry`] items in topological parent-first order with exact AND semantics.
+    pub fn evaluate_entries(entries: &[MediaQueryEntry], env: &MediaEnv) -> Self {
+        let len = entries.len();
+        let mut mask = Self::with_len(len);
+        for (i, entry) in entries.iter().enumerate() {
+            let parent_ok = entry.parent.is_none_or(|p| mask.is_active(Some(p)));
+            if parent_ok && eval_media_query(&entry.query, env) {
+                mask.set_bit(i);
+            }
+        }
+        mask
+    }
+
+    fn with_len(len: usize) -> Self {
         let overflow_words = len.saturating_sub(INLINE_MEDIA_CAP).div_ceil(64);
-        let mut overflow = if overflow_words > 0 {
+        let overflow = if overflow_words > 0 {
             vec![0u64; overflow_words]
         } else {
             Vec::new()
         };
-        for (i, q) in queries.iter().enumerate() {
-            if eval_media_query(q, env) {
-                let word = i >> 6;
-                let bit = 1u64 << (i & 63);
-                if word < INLINE_MEDIA_WORDS {
-                    inline_bits[word] |= bit;
-                } else if let Some(slot) = overflow.get_mut(word - INLINE_MEDIA_WORDS) {
-                    *slot |= bit;
-                }
-            }
-        }
         Self {
-            inline_bits,
+            inline_bits: [0u64; INLINE_MEDIA_WORDS],
             overflow,
             len,
+        }
+    }
+
+    #[inline]
+    fn set_bit(&mut self, i: usize) {
+        let word = i >> 6;
+        let bit = 1u64 << (i & 63);
+        if word < INLINE_MEDIA_WORDS {
+            self.inline_bits[word] |= bit;
+        } else if let Some(slot) = self.overflow.get_mut(word - INLINE_MEDIA_WORDS) {
+            *slot |= bit;
         }
     }
 
@@ -204,7 +233,12 @@ fn eval_single_media_query(raw: &str, env: &MediaEnv) -> bool {
     let mut negate = false;
     let media_part_consumed = if let Some(after_not) = strip_leading_kw_ci(first, "not") {
         negate = true;
-        check_media_type(after_not.trim(), env.media_type)
+        let t = after_not.trim();
+        if t.starts_with('(') {
+            eval_media_feature(t, env)
+        } else {
+            check_media_type(t, env.media_type)
+        }
     } else if let Some(after_only) = strip_leading_kw_ci(first, "only") {
         check_media_type(after_only.trim(), env.media_type)
     } else if !first.starts_with('(') {

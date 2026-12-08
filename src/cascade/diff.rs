@@ -9,6 +9,7 @@ use crate::registry::{
     PROP_CONTAINER_NAME, PROP_CONTAINER_TYPE, PROP_FONT_SIZE, PROP_LINE_HEIGHT, PROP_WRITING_MODE,
     PropertyDescriptor, PropertyId,
 };
+use crate::selector::PSEUDO_ELEMENT_SLOTS;
 use crate::values::ComputedValue;
 
 use super::container::is_container_type_active;
@@ -22,10 +23,8 @@ pub(crate) fn diff_and_classify(
     old_non_inh_id: u32,
     new_inh_id: u32,
     new_non_inh_id: u32,
-    old_before: Option<(u32, u32)>,
-    new_before: Option<(u32, u32)>,
-    old_after: Option<(u32, u32)>,
-    new_after: Option<(u32, u32)>,
+    old_pseudos: &[Option<(u32, u32)>; PSEUDO_ELEMENT_SLOTS],
+    new_pseudos: &[Option<(u32, u32)>; PSEUDO_ELEMENT_SLOTS],
     cold_prev_scratch: &mut Vec<(u16, ComputedValue)>,
     cold_next_scratch: &mut Vec<(u16, ComputedValue)>,
     out_mask: &mut [u64; 8],
@@ -42,37 +41,23 @@ pub(crate) fn diff_and_classify(
     );
 
     let mut pseudo_toggled = false;
-    match (old_before, new_before) {
-        (Some((obi, obni)), Some((nbi, nbni))) => {
-            diff_style_pair_sparse(
-                arena,
-                obi,
-                obni,
-                nbi,
-                nbni,
-                cold_prev_scratch,
-                cold_next_scratch,
-                out_mask,
-            );
+    for (old_p, new_p) in old_pseudos.iter().zip(new_pseudos.iter()) {
+        match (*old_p, *new_p) {
+            (Some((opi, opni)), Some((npi, npni))) => {
+                diff_style_pair_sparse(
+                    arena,
+                    opi,
+                    opni,
+                    npi,
+                    npni,
+                    cold_prev_scratch,
+                    cold_next_scratch,
+                    out_mask,
+                );
+            }
+            (a, b) if a != b => pseudo_toggled = true,
+            _ => {}
         }
-        (a, b) if a != b => pseudo_toggled = true,
-        _ => {}
-    }
-    match (old_after, new_after) {
-        (Some((oai, oani)), Some((nai, nani))) => {
-            diff_style_pair_sparse(
-                arena,
-                oai,
-                oani,
-                nai,
-                nani,
-                cold_prev_scratch,
-                cold_next_scratch,
-                out_mask,
-            );
-        }
-        (a, b) if a != b => pseudo_toggled = true,
-        _ => {}
     }
 
     let mut damage = if pseudo_toggled {

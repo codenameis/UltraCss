@@ -25,6 +25,7 @@ pub enum ValueTag {
     VarSlice = 16,
     RawSlice = 17,
     LinearCalc = 18,
+    PendingShorthand = 19,
 }
 
 impl ValueTag {
@@ -50,6 +51,7 @@ impl ValueTag {
             16 => Self::VarSlice,
             17 => Self::RawSlice,
             18 => Self::LinearCalc,
+            19 => Self::PendingShorthand,
             _ => Self::RawSlice,
         }
     }
@@ -84,119 +86,7 @@ const INLINE_PX_MIN: f32 = -16000.0;
 const INLINE_PX_MAX: f32 = 16000.0;
 const INLINE_PX_ROUND_EPSILON: f32 = 1e-4;
 
-/// Length unit code for relative dimensions deferred until cascade/layout.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u16)]
-pub enum RelLengthUnit {
-    Rem = 0,
-    Em = 1,
-    Vw = 2,
-    Vh = 3,
-    Ch = 4,
-    Rch = 5,
-    Ex = 6,
-    Rex = 7,
-    Ic = 8,
-    Ric = 9,
-    Cap = 10,
-    Rcap = 11,
-    Lh = 12,
-    Rlh = 13,
-    Vmin = 14,
-    Vmax = 15,
-    Cqw = 16,
-    Cqh = 17,
-    Cqi = 18,
-    Cqb = 19,
-    Cqmin = 20,
-    Cqmax = 21,
-}
-
-impl RelLengthUnit {
-    #[inline(always)]
-    pub const fn from_u16(v: u16) -> Self {
-        match v {
-            0 => Self::Rem,
-            1 => Self::Em,
-            2 => Self::Vw,
-            3 => Self::Vh,
-            4 => Self::Ch,
-            5 => Self::Rch,
-            6 => Self::Ex,
-            7 => Self::Rex,
-            8 => Self::Ic,
-            9 => Self::Ric,
-            10 => Self::Cap,
-            11 => Self::Rcap,
-            12 => Self::Lh,
-            13 => Self::Rlh,
-            14 => Self::Vmin,
-            15 => Self::Vmax,
-            16 => Self::Cqw,
-            17 => Self::Cqh,
-            18 => Self::Cqi,
-            19 => Self::Cqb,
-            20 => Self::Cqmin,
-            _ => Self::Cqmax,
-        }
-    }
-
-    #[inline]
-    pub fn from_str_unit(unit: &str) -> Option<Self> {
-        let bytes = unit.as_bytes();
-        if bytes.len() < 2 || bytes.len() > 6 {
-            return None;
-        }
-        let mut low = [0u8; 6];
-        for (dst, &src) in low.iter_mut().zip(bytes.iter()) {
-            if !src.is_ascii() {
-                return None;
-            }
-            *dst = src.to_ascii_lowercase();
-        }
-        match &low[..bytes.len()] {
-            b"rem" => Some(Self::Rem),
-            b"em" => Some(Self::Em),
-            b"vw" | b"svw" | b"lvw" | b"dvw" => Some(Self::Vw),
-            b"vh" | b"svh" | b"lvh" | b"dvh" => Some(Self::Vh),
-            b"vmin" | b"svmin" | b"lvmin" | b"dvmin" => Some(Self::Vmin),
-            b"vmax" | b"svmax" | b"lvmax" | b"dvmax" => Some(Self::Vmax),
-            b"ch" => Some(Self::Ch),
-            b"rch" => Some(Self::Rch),
-            b"ex" => Some(Self::Ex),
-            b"rex" => Some(Self::Rex),
-            b"ic" => Some(Self::Ic),
-            b"ric" => Some(Self::Ric),
-            b"cap" => Some(Self::Cap),
-            b"rcap" => Some(Self::Rcap),
-            b"lh" => Some(Self::Lh),
-            b"rlh" => Some(Self::Rlh),
-            b"cqw" => Some(Self::Cqw),
-            b"cqh" => Some(Self::Cqh),
-            b"cqi" => Some(Self::Cqi),
-            b"cqb" => Some(Self::Cqb),
-            b"cqmin" => Some(Self::Cqmin),
-            b"cqmax" => Some(Self::Cqmax),
-            _ => None,
-        }
-    }
-
-    #[inline(always)]
-    pub const fn is_root_font_relative(self) -> bool {
-        matches!(
-            self,
-            Self::Rem | Self::Rch | Self::Rex | Self::Ric | Self::Rcap | Self::Rlh
-        )
-    }
-
-    #[inline(always)]
-    pub const fn is_container_relative(self) -> bool {
-        matches!(
-            self,
-            Self::Cqw | Self::Cqh | Self::Cqi | Self::Cqb | Self::Cqmin | Self::Cqmax
-        )
-    }
-}
+pub use crate::tokenizer::RelLengthUnit;
 
 /// Packs header `[prop_id: 10 | important: 1 | value_tag: 5 | payload: 16]`.
 #[inline(always)]
@@ -223,29 +113,33 @@ pub struct DeclBlock {
     pub word_len: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingShorthandEntry {
+    pub shorthand_id: u16,
+    pub text_len: u16,
+    pub text_off: u32,
+}
+
 /// Contiguous `u32` bytecode pool storing all declarations with zero per-declaration heap allocs.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PoolCheckpoint {
     pub words: usize,
     pub text: usize,
     pub linear_calcs: usize,
+    pub pending_shorthands: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct DeclarationPool {
-    pub(crate) words: Vec<u32>,
+    pub words: Vec<u32>,
     pub(crate) text: Vec<u8>,
     pub(crate) linear_calcs: Vec<LinearCalc>,
+    pub(crate) pending_shorthands: Vec<PendingShorthandEntry>,
 }
 
 impl DeclarationPool {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[inline]
-    pub fn words(&self) -> &[u32] {
-        &self.words
     }
 
     #[inline]
@@ -259,6 +153,7 @@ impl DeclarationPool {
             words: self.words.len(),
             text: self.text.len(),
             linear_calcs: self.linear_calcs.len(),
+            pending_shorthands: self.pending_shorthands.len(),
         }
     }
 
@@ -267,6 +162,7 @@ impl DeclarationPool {
         self.words.truncate(cp.words);
         self.text.truncate(cp.text);
         self.linear_calcs.truncate(cp.linear_calcs);
+        self.pending_shorthands.truncate(cp.pending_shorthands);
     }
 
     #[inline]
@@ -274,15 +170,25 @@ impl DeclarationPool {
         self.words.clear();
         self.text.clear();
         self.linear_calcs.clear();
+        self.pending_shorthands.clear();
+    }
+
+    pub(crate) fn push_text_checked(&mut self, s: &str) -> (u32, u16, bool) {
+        let trimmed = s.trim();
+        let max_len = u16::MAX as usize;
+        let truncated = trimmed.len() > max_len;
+        let mut cap = trimmed.len().min(max_len);
+        while cap > 0 && !trimmed.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let bytes = &trimmed.as_bytes()[..cap];
+        let off = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
+        self.text.extend_from_slice(bytes);
+        (off, cap as u16, truncated)
     }
 
     pub fn push_text(&mut self, s: &str) -> (u32, u16) {
-        let trimmed = s.trim();
-        let bytes = trimmed.as_bytes();
-        // Fast check against tail reuse if identical or simple append
-        let off = u32::try_from(self.text.len()).unwrap_or(u32::MAX);
-        let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
-        self.text.extend_from_slice(&bytes[..len as usize]);
+        let (off, len, _) = self.push_text_checked(s);
         (off, len)
     }
 
@@ -352,6 +258,34 @@ impl DeclarationPool {
         self.linear_calcs.get(idx as usize).copied()
     }
 
+    pub(crate) fn push_pending_shorthand_entry(&mut self, shorthand_id: u16, s: &str) -> u32 {
+        let (text_off, text_len) = self.push_text(s);
+        let idx = u32::try_from(self.pending_shorthands.len()).unwrap_or(u32::MAX);
+        self.pending_shorthands.push(PendingShorthandEntry {
+            shorthand_id,
+            text_len,
+            text_off,
+        });
+        idx
+    }
+
+    #[inline]
+    pub(crate) fn push_pending_shorthand(
+        &mut self,
+        prop: PropertyId,
+        important: bool,
+        pending_idx: u32,
+    ) {
+        self.words
+            .push(pack_header(prop, important, ValueTag::PendingShorthand, 0));
+        self.words.push(pending_idx);
+    }
+
+    #[inline(always)]
+    pub fn pending_shorthand(&self, idx: u32) -> Option<PendingShorthandEntry> {
+        self.pending_shorthands.get(idx as usize).copied()
+    }
+
     /// Number of words occupied by the instruction starting at `cursor`.
     #[inline(always)]
     pub fn instruction_word_len(tag: ValueTag) -> usize {
@@ -374,7 +308,8 @@ impl DeclarationPool {
             | ValueTag::TimeMs
             | ValueTag::VarSlice
             | ValueTag::RawSlice
-            | ValueTag::LinearCalc => 2,
+            | ValueTag::LinearCalc
+            | ValueTag::PendingShorthand => 2,
         }
     }
 

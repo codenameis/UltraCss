@@ -1,12 +1,9 @@
-use alloc_std_cow::Cow;
-mod alloc_std_cow {
-    pub(super) use std::borrow::Cow;
-}
+use std::borrow::Cow;
 
 use super::{
-    CustomDecl, InlineCustomSpan, RULE_FLAG_HAS_EARLY_PROPS, RULE_FLAG_HAS_IMPORTANT,
-    RULE_FLAG_HAS_REVERT, RULE_FLAG_USES_CQ_UNITS, RULE_FLAG_USES_LOGICAL,
-    RULE_FLAG_USES_ROOT_FONT_UNITS, RULE_FLAG_USES_VAR,
+    CustomDecl, RULE_FLAG_HAS_EARLY_PROPS, RULE_FLAG_HAS_IMPORTANT, RULE_FLAG_HAS_REVERT,
+    RULE_FLAG_USES_CQ_UNITS, RULE_FLAG_USES_LOGICAL, RULE_FLAG_USES_ROOT_FONT_UNITS,
+    RULE_FLAG_USES_VAR,
 };
 use crate::bytecode::{
     CssWide, DeclarationPool, RelLengthUnit, ValueTag, pack_header, unpack_header,
@@ -15,9 +12,10 @@ use crate::error::CssError;
 use crate::i18n::logical::logical_group_id;
 use crate::registry::{PropertyId, props};
 use crate::selector::AtomTable;
-use crate::tokenizer::{Token, TokenKind, advance_escape, tokenize, utf8_char_len};
+use crate::tokenizer::{
+    Token, TokenKind, advance_escape, is_css_ident_byte, tokenize, utf8_char_len,
+};
 use crate::values::compile_declaration;
-use crate::var_eval::is_css_ident_byte;
 
 const BITSET_WORDS: usize = 8;
 
@@ -26,6 +24,7 @@ pub(super) struct FinalizedRuleDecls {
     pub custom_len: u16,
     pub normal_mask: [u64; BITSET_WORDS],
     pub imp_mask: [u64; BITSET_WORDS],
+    pub truncated: bool,
 }
 
 /// Finalizes declarations inside `pool.words[word_start..]` into winner-first order,
@@ -84,7 +83,9 @@ pub(super) fn finalize_rule_decls_winner_first(
 
     pool.words.truncate(word_start);
     pool.words.extend_from_slice(scratch_words);
-    let final_word_len = pool.words.len().saturating_sub(word_start).min(u16::MAX as usize) as u16;
+    let raw_word_len = pool.words.len().saturating_sub(word_start);
+    let final_word_len = raw_word_len.min(u16::MAX as usize) as u16;
+    let words_truncated = raw_word_len > u16::MAX as usize;
 
     // Deduplicate identical custom properties per (name_atom, important) keeping last declaration first.
     if custom_start < custom_decls.len() {
@@ -103,16 +104,16 @@ pub(super) fn finalize_rule_decls_winner_first(
         custom_decls.truncate(custom_start);
         custom_decls.extend_from_slice(&kept);
     }
-    let final_custom_len = custom_decls
-        .len()
-        .saturating_sub(custom_start)
-        .min(u16::MAX as usize) as u16;
+    let raw_custom_len = custom_decls.len().saturating_sub(custom_start);
+    let final_custom_len = raw_custom_len.min(u16::MAX as usize) as u16;
+    let custom_truncated = raw_custom_len > u16::MAX as usize;
 
     FinalizedRuleDecls {
         word_len: final_word_len,
         custom_len: final_custom_len,
         normal_mask: seen_normal,
         imp_mask: seen_important,
+        truncated: words_truncated || custom_truncated,
     }
 }
 
@@ -132,6 +133,7 @@ fn accumulate_instr_flags(
         || pid == props::PROP_DIRECTION
         || pid == props::PROP_TEXT_ORIENTATION
         || pid == props::PROP_FONT_SIZE
+        || pid == props::PROP_COLOR_SCHEME
     {
         *flags |= RULE_FLAG_HAS_EARLY_PROPS;
     }
@@ -184,6 +186,15 @@ fn accumulate_instr_flags(
                 scan_text_unit_flags(s, flags);
             }
         }
+        ValueTag::PendingShorthand => {
+            *flags |= RULE_FLAG_USES_VAR;
+            if let Some(&idx) = extra.first()
+                && let Some(pe) = pool.pending_shorthand(idx)
+            {
+                let s = pool.text_slice(pe.text_off, pe.text_len);
+                scan_text_unit_flags(s, flags);
+            }
+        }
         _ => {}
     }
 }
@@ -224,7 +235,7 @@ pub(crate) fn parse_inline_declarations(
     atoms: &AtomTable,
     pool: &mut DeclarationPool,
     custom_out: &mut Vec<CustomDecl>,
-    inline_named_customs: &mut Vec<InlineCustomSpan>,
+    inline_named_customs: &mut Vec<(u32, u16, u32, u16, bool)>,
     tok_buf: &mut Vec<Token>,
     diagnostics: &mut Vec<CssError>,
 ) {
@@ -269,7 +280,13 @@ pub(crate) fn parse_inline_declarations(
         };
         if name.starts_with("--") {
             if let Some(atom) = atoms.get_id(name) {
-                let (val_off, val_len) = pool.push_text(val);
+                let (val_off, val_len, truncated) = pool.push_text_checked(val);
+                if truncated {
+                    diagnostics.push(CssError::Syntax {
+                        offset: 0,
+                        reason: "custom property value exceeded u16 capacity",
+                    });
+                }
                 custom_out.push(CustomDecl {
                     name_atom: atom,
                     val_off,
@@ -277,15 +294,15 @@ pub(crate) fn parse_inline_declarations(
                     important,
                 });
             } else {
-                let (name_off, name_len) = pool.push_text(name);
-                let (val_off, val_len) = pool.push_text(val);
-                inline_named_customs.push(InlineCustomSpan {
-                    name_off,
-                    name_len,
-                    val_off,
-                    val_len,
-                    important,
-                });
+                let (n_off, n_len, n_trunc) = pool.push_text_checked(name);
+                let (v_off, v_len, v_trunc) = pool.push_text_checked(val);
+                if n_trunc || v_trunc {
+                    diagnostics.push(CssError::Syntax {
+                        offset: 0,
+                        reason: "inline custom property exceeded u16 capacity",
+                    });
+                }
+                inline_named_customs.push((n_off, n_len, v_off, v_len, important));
             }
             continue;
         }
@@ -330,13 +347,12 @@ pub(crate) fn split_declaration_with_tokens<'a>(
         return None;
     }
 
-    let mut tail = tok_buf
-        .get(c_idx + 1..)
-        .unwrap_or(&[])
+    let mut rev_tail = tok_buf
+        .get(c_idx + 1..)?
         .iter()
         .rev()
         .filter(|t| t.kind != TokenKind::Whitespace);
-    let (important, val_end) = match (tail.next(), tail.next()) {
+    let (important, val_end) = match (rev_tail.next(), rev_tail.next()) {
         (Some(kw), Some(bang))
             if bang.kind == TokenKind::Delim
                 && bang.slice(raw) == "!"

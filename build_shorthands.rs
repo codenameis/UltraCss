@@ -21,6 +21,8 @@ pub const SH_GRID_TEMPLATE: u8 = 13;
 pub const SH_GRID: u8 = 14;
 pub const SH_SEQUENCE: u8 = 15;
 pub const SH_ALL: u8 = 16;
+pub const SH_WHITE_SPACE: u8 = 17;
+pub const SH_TEXT_DECORATION: u8 = 18;
 
 const fn sh(name: &'static str, kind: u8, targets: &'static [&'static str]) -> ShorthandSpec {
     ShorthandSpec { name, kind, targets }
@@ -74,7 +76,7 @@ pub fn build_shorthands() -> Vec<ShorthandSpec> {
         sh("cue", SH_TWO_AXIS, &["cue-before", "cue-after"]),
         sh("interest-delay", SH_TWO_AXIS, &["interest-delay-start", "interest-delay-end"]),
         sh("text-wrap", SH_SEQUENCE, &["text-wrap-mode", "text-wrap-style"]),
-        sh("white-space", SH_SEQUENCE, &["white-space-collapse", "text-wrap-mode"]),
+        sh("white-space", SH_WHITE_SPACE, &["white-space-collapse", "text-wrap-mode"]),
         sh("text-box", SH_SEQUENCE, &["text-box-trim", "text-box-edge"]),
         sh("text-spacing", SH_SEQUENCE, &["text-autospace", "text-spacing-trim"]),
         sh("scroll-timeline", SH_SEQUENCE, &["scroll-timeline-name", "scroll-timeline-axis"]),
@@ -122,7 +124,7 @@ pub fn build_shorthands() -> Vec<ShorthandSpec> {
         sh("font-synthesis", SH_SEQUENCE, &["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps"]),
         sh("transition", SH_TRANSITION, &["transition-property", "transition-duration", "transition-timing-function", "transition-delay"]),
         sh("animation", SH_ANIMATION, &["animation-name", "animation-duration", "animation-timing-function", "animation-delay", "animation-iteration-count", "animation-direction", "animation-fill-mode", "animation-play-state"]),
-        sh("text-decoration", SH_SEQUENCE, &["text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"]),
+        sh("text-decoration", SH_TEXT_DECORATION, &["text-decoration-line", "text-decoration-style", "text-decoration-color", "text-decoration-thickness"]),
         sh("text-emphasis", SH_SEQUENCE, &["text-emphasis-style", "text-emphasis-color"]),
         sh("list-style", SH_SEQUENCE, &["list-style-type", "list-style-position", "list-style-image"]),
         sh("columns", SH_SEQUENCE, &["column-width", "column-count"]),

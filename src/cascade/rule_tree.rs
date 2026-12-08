@@ -82,6 +82,7 @@ pub(crate) fn reconstruct_rules_from_node(
                 origin: rule.origin,
                 layer_order: rule.layer_order,
                 is_inline: false,
+                scope_proximity: u16::MAX,
             });
         }
         rule_node_id = node.parent;

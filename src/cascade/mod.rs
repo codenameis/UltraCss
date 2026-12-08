@@ -1,23 +1,27 @@
 mod ancestor_chain;
 mod apply;
+mod apply_pass;
 mod apply_values;
 pub mod container;
 pub(crate) mod container_index;
 mod diff;
 mod engine;
+mod pending;
+mod registered;
 mod resolve;
 mod rule_tree;
+mod scope;
 mod structural;
 
 use self::container::ContainerCtx;
 use crate::arena::{ColdInherited, CustomVarPair};
 use crate::bytecode::DeclarationPool;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
-use crate::parser::{CustomDecl, InlineCustomSpan};
+use crate::parser::CustomDecl;
 use crate::registry::PropertyId;
 use crate::selector::CascadeOrigin;
 use crate::tokenizer::Token;
-use crate::values::{ComputedValue, ShadowLayer};
+use crate::values::ComputedValue;
 
 use ancestor_chain::{AncestorChainTable, SharingCache};
 
@@ -68,7 +72,6 @@ pub struct RestyleSummary {
     pub layout_damage: bool,
     pub composite_only: bool,
     pub container_reruns: usize,
-    pub compaction_recommended: bool,
 }
 
 /// Statistics gathered across cascade runs for performance telemetry.
@@ -100,6 +103,7 @@ pub(crate) struct CascadeRuleEntry {
     pub origin: CascadeOrigin,
     pub layer_order: u16,
     pub is_inline: bool,
+    pub scope_proximity: u16,
 }
 
 #[derive(Clone, Copy)]
@@ -125,17 +129,13 @@ pub struct CascadeScratch {
     pub(crate) custom_history: Vec<(u32, CascadeOrigin, u16, bool, Option<u32>)>,
     pub(crate) inline_pool: DeclarationPool,
     pub(crate) inline_customs: Vec<CustomDecl>,
-    pub(crate) inline_named_raw: Vec<InlineCustomSpan>,
+    pub(crate) inline_named_raw: Vec<(u32, u16, u32, u16, bool)>,
     pub(crate) inline_toks: Vec<Token>,
-    pub(crate) shadow_scratch: Vec<ShadowLayer>,
-    pub(crate) font_fam_scratch: String,
     pub(crate) reverts: Vec<(u16, RevertScope)>,
     pub(crate) dirty_seed_scratch: Vec<usize>,
     pub(crate) invalidation_epoch_marks: Vec<u32>,
     pub(crate) restyle_epoch_marks: Vec<u32>,
     pub(crate) restyle_epoch: u32,
-    pub(crate) restyle_buf_slots: Vec<(u32, u32)>,
-    pub(crate) restyle_buf_epoch: u32,
     pub(crate) topo_chain: Vec<usize>,
     pub(crate) depth_buckets: [Vec<usize>; MAX_INVALIDATION_DEPTH],
     pub(crate) overflow_depth_buf: Vec<(usize, usize)>,
@@ -147,6 +147,12 @@ pub struct CascadeScratch {
     pub(crate) cold_non_inh: [Vec<(u16, ComputedValue)>; 16],
     pub(crate) diff_cold_prev: Vec<(u16, ComputedValue)>,
     pub(crate) diff_cold_next: Vec<(u16, ComputedValue)>,
+    pub(crate) pending_expanded_pool: DeclarationPool,
+    pub(crate) pending_cache: Vec<pending::PendingCacheEntry>,
+    pub(crate) deferred_reg_vars: Vec<(u32, u32)>,
+    pub(crate) container_index_sheet: u64,
+    pub(crate) container_index_gen: u64,
+    pub(crate) container_index: container_index::ContainerIntervalIndex,
 }
 
 const EMPTY_BUCKET: Vec<usize> = Vec::new();
@@ -173,15 +179,11 @@ impl CascadeScratch {
             inline_customs: Vec::new(),
             inline_named_raw: Vec::new(),
             inline_toks: Vec::new(),
-            shadow_scratch: Vec::with_capacity(4),
-            font_fam_scratch: String::with_capacity(128),
             reverts: Vec::new(),
             dirty_seed_scratch: Vec::new(),
             invalidation_epoch_marks: Vec::new(),
             restyle_epoch_marks: Vec::new(),
             restyle_epoch: 0,
-            restyle_buf_slots: Vec::new(),
-            restyle_buf_epoch: 0,
             topo_chain: Vec::with_capacity(64),
             depth_buckets: [EMPTY_BUCKET; MAX_INVALIDATION_DEPTH],
             overflow_depth_buf: Vec::new(),
@@ -193,7 +195,28 @@ impl CascadeScratch {
             cold_non_inh: Default::default(),
             diff_cold_prev: Vec::with_capacity(8),
             diff_cold_next: Vec::with_capacity(8),
+            pending_expanded_pool: DeclarationPool::new(),
+            pending_cache: Vec::new(),
+            deferred_reg_vars: Vec::new(),
+            container_index_sheet: 0,
+            container_index_gen: 0,
+            container_index: container_index::ContainerIntervalIndex::default(),
         }
+    }
+
+    pub(crate) fn ensure_container_index(
+        &mut self,
+        sheet: &crate::parser::Stylesheet,
+    ) -> &container_index::ContainerIntervalIndex {
+        if self.container_index_sheet != sheet.sheet_id
+            || self.container_index_gen != sheet.container_gen
+        {
+            self.container_index =
+                container_index::ContainerIntervalIndex::build(&sheet.container_rules);
+            self.container_index_sheet = sheet.sheet_id;
+            self.container_index_gen = sheet.container_gen;
+        }
+        &self.container_index
     }
 
     pub(crate) fn clear_cold(&mut self) {
@@ -214,14 +237,6 @@ impl CascadeScratch {
     pub(crate) fn clear_depth_buckets(&mut self) {
         for b in &mut self.depth_buckets {
             b.clear();
-        }
-    }
-
-    pub(crate) fn begin_restyle_buffer(&mut self, buf: &mut RestyleBuffer) {
-        buf.clear();
-        self.restyle_buf_epoch = self.restyle_buf_epoch.wrapping_add(1).max(1);
-        if self.restyle_buf_epoch == 1 {
-            self.restyle_buf_slots.fill((0, 0));
         }
     }
 }

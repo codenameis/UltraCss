@@ -29,15 +29,15 @@ pub(crate) const INV_SIB_SUBSEQ_ALL_MASK: u16 =
 #[derive(Clone, Debug, Default)]
 pub struct InvalidationMap {
     atom_flags: Vec<u16>,
-    pub descendant_pseudos: u16,
+    pub descendant_pseudos: u32,
     pub descendant_universal: bool,
     pub descendant_lang: bool,
     pub descendant_dir: bool,
-    pub sibling_next_pseudos: u16,
-    pub sibling_subseq_pseudos: u16,
-    pub sibling_next_desc_pseudos: u16,
-    pub sibling_subseq_desc_pseudos: u16,
-    pub has_pseudos: u16,
+    pub sibling_next_pseudos: u32,
+    pub sibling_subseq_pseudos: u32,
+    pub sibling_next_desc_pseudos: u32,
+    pub sibling_subseq_desc_pseudos: u32,
+    pub has_pseudos: u32,
     pub has_any_has_prev_next: bool,
     pub has_any_has_prev_all: bool,
     pub has_any_has_ancestor: bool,
@@ -77,6 +77,18 @@ impl InvalidationMap {
             self.atom_flags.resize(idx + 1, 0);
         }
         self.atom_flags[idx] |= bit;
+    }
+
+    pub(crate) fn record_scope_selector(&mut self, sel: &Selector, pool: &SelectorPool) {
+        if !sel.valid {
+            return;
+        }
+        for comp in pool.iter_compounds(sel) {
+            self.record_compound_descendant(comp.parts_words, pool);
+            for part in comp.iter_parts() {
+                self.scan_lang_dir_deps(part, pool);
+            }
+        }
     }
 
     pub fn record_selector(&mut self, sel: &Selector, pool: &SelectorPool) {
@@ -194,17 +206,26 @@ impl InvalidationMap {
                         )
                     }
                     Combinator::NextSibling => {
+                        let has_sibling_chain = inner_has_subseq || inner_has_next;
                         let anc = if sub.compound_count > 1 {
-                            INV_HAS_ANCESTOR | INV_HAS_ANCESTOR_PREV_NEXT
+                            INV_HAS_ANCESTOR
+                                | INV_HAS_ANCESTOR_PREV_NEXT
+                                | if has_sibling_chain {
+                                    INV_HAS_ANCESTOR_PREV_ALL
+                                } else {
+                                    0
+                                }
                         } else {
                             0
                         };
                         (
-                            INV_HAS_PREV_NEXT | anc,
-                            false,
+                            INV_HAS_PREV_NEXT
+                                | if has_sibling_chain { INV_HAS_PREV_ALL } else { 0 }
+                                | anc,
+                            has_sibling_chain,
                             true,
                             sub.compound_count > 1,
-                            false,
+                            sub.compound_count > 1 && has_sibling_chain,
                             sub.compound_count > 1,
                         )
                     }
@@ -274,7 +295,7 @@ impl InvalidationMap {
         while let Some((part, step)) = pool.decode_op(parts_words, pos) {
             pos += step;
             match part {
-                SimpleOp::Universal | SimpleOp::Root | SimpleOp::Host => {
+                SimpleOp::Universal | SimpleOp::Root | SimpleOp::Host | SimpleOp::Scope => {
                     self.descendant_universal = true;
                     self.any_descendant_non_pseudo = true;
                 }

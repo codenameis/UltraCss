@@ -1,5 +1,6 @@
 mod mix;
 mod parse;
+mod relative;
 mod spaces;
 
 use core::fmt::Write as _;
@@ -93,38 +94,71 @@ impl CssColor {
     }
 }
 
+/// Evaluation context passed to CSS Color 4/5 parsers for `currentcolor` and `light-dark()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorEvalContext {
+    pub current_color: Option<Rgba8>,
+    pub is_dark: bool,
+}
+
 /// Returns `true` if `raw` explicitly references CSS `currentcolor` (for deferred resolution).
 pub fn uses_current_color(raw: &str) -> bool {
-    raw.len() >= 12
-        && raw
-            .as_bytes()
-            .windows(12)
-            .any(|w| w.eq_ignore_ascii_case(b"currentcolor"))
+    crate::tokenizer::contains_ascii_ci(raw.as_bytes(), b"currentcolor")
 }
 
-/// Parses any CSS Color 4 expression, preserving `CssColor::CurrentColor` when standalone.
+/// Returns `true` if `raw` contains CSS Color 5 `light-dark(...)`.
+pub fn uses_light_dark(raw: &str) -> bool {
+    crate::tokenizer::contains_ascii_ci(raw.as_bytes(), b"light-dark(")
+}
+
+/// Returns `true` if `raw` depends on element cascade state (`currentcolor` or `light-dark()`).
+pub fn uses_deferred_color(raw: &str) -> bool {
+    uses_current_color(raw) || uses_light_dark(raw)
+}
+
+/// Parses any CSS Color 4/5 expression, preserving `CssColor::CurrentColor` when standalone.
 pub fn parse_css_color(raw: &str) -> Option<CssColor> {
-    parse::parse_css_color_inner(raw, None)
+    parse::parse_css_color_inner(raw, ColorEvalContext::default())
 }
 
-/// Parses any CSS Color 4 expression and resolves `currentcolor` (including inside `color-mix()`).
+/// Parses any CSS Color 4/5 expression and resolves `currentcolor` (including inside `color-mix()`).
 pub fn parse_css_color_with_current(raw: &str, current_color: Rgba8) -> Option<CssColor> {
-    parse::parse_css_color_inner(raw, Some(current_color))
+    parse::parse_css_color_inner(
+        raw,
+        ColorEvalContext {
+            current_color: Some(current_color),
+            is_dark: false,
+        },
+    )
 }
 
-pub(super) fn split_once_top(s: &str, needle: char) -> Option<(&str, &str)> {
+/// Parses any CSS Color 4/5 expression using full [`ColorEvalContext`] (`currentcolor` + dark-mode bit).
+pub fn parse_css_color_with_ctx(raw: &str, ctx: ColorEvalContext) -> Option<CssColor> {
+    parse::parse_css_color_inner(raw, ctx)
+}
+
+pub(super) use crate::tokenizer::split_once_top_level as split_once_top;
+
+pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
     let mut depth = 0usize;
+    let mut start = 0usize;
     for (idx, ch) in s.char_indices() {
         match ch {
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
-            c if c == needle && depth == 0 => {
-                return Some((&s[..idx], &s[idx + c.len_utf8()..]));
+            ',' if depth == 0 => {
+                out.push(s[start..idx].trim());
+                start = idx + 1;
             }
             _ => {}
         }
     }
-    None
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 /// Sorted W3C CSS Color 4 named color table (lowercase).

@@ -1,9 +1,10 @@
 use crate::calc::{CalcContext, convert_length_unit};
 use crate::parser::ContainerRule;
+use crate::tokenizer::ascii_lower_buf;
 use crate::values::{split_number_unit, split_top_level_comma};
 
 use super::container::{
-    ContainerCtx, sanitize_container_dim, split_top_level_keyword,
+    ContainerCtx, resolve_physical_and_logical_dims, sanitize_container_dim, split_top_level_keyword,
     strip_leading_kw, strip_outer_parens, eval_container_query,
 };
 
@@ -219,11 +220,14 @@ fn sample_ctx(axis: AxisKind, sample: Option<f32>) -> ContainerCtx {
             height: sample,
         },
     };
-    ContainerCtx {
+    let mut ctx = ContainerCtx {
         size: Some(sz),
         is_vertical: false,
         calc: CalcContext::default(),
-    }
+    };
+    let _ = resolve_physical_and_logical_dims(&ctx);
+    ctx.calc = CalcContext::default();
+    ctx
 }
 
 fn extract_single_axis(
@@ -281,7 +285,8 @@ fn extract_atom_expr(raw: &str, axis_out: &mut Option<AxisKind>, out: &mut Vec<f
         }
     }
     if let Some((feat, val)) = s.split_once(':') {
-        let axis = match feat.trim().to_ascii_lowercase().as_str() {
+        let mut fbuf = [0u8; 20];
+        let axis = match ascii_lower_buf(feat.trim(), &mut fbuf).unwrap_or("") {
             "min-width" | "max-width" => AxisKind::Width,
             "min-height" | "max-height" => AxisKind::Height,
             "min-inline-size" | "max-inline-size" => AxisKind::InlineSize,
@@ -371,7 +376,8 @@ fn record_axis_bound(
 }
 
 fn axis_from_name(name: &str) -> Option<AxisKind> {
-    match name.to_ascii_lowercase().as_str() {
+    let mut nbuf = [0u8; 16];
+    match ascii_lower_buf(name, &mut nbuf).unwrap_or("") {
         "width" => Some(AxisKind::Width),
         "height" => Some(AxisKind::Height),
         "inline-size" => Some(AxisKind::InlineSize),

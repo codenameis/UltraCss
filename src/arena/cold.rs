@@ -3,7 +3,7 @@ use core::mem::size_of;
 use crate::calc::CalcContext;
 use crate::color::{CssColor, Rgba8};
 use crate::registry::{
-    COLD_INH_PROP_COUNT, DESCRIPTORS, PropertyId, StorageClass, initial_value_str,
+    COLD_INH_PROP_COUNT, DESCRIPTORS, PropertyId, SG_COLD_INH_SUBARENA, initial_value_str,
 };
 use crate::values::{ComputedValue, ShadowLayer, parse_computed_value};
 
@@ -25,7 +25,7 @@ pub(crate) struct CustomEnvSpan {
 /// Pseudo-element mapping entry linking an element `node_id` to a deduplicated `(inh_id, non_inh_id)` pair.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PseudoEntry {
+pub struct PseudoEntry {
     pub node_id: u32,
     pub pair_idx: u32,
 }
@@ -35,7 +35,7 @@ const _: () = assert!(size_of::<PseudoEntry>() == 8);
 /// Compact 16-byte rule-tree node stored inside [`crate::arena::StyleArena`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct RuleTreeNode {
+pub struct RuleTreeNode {
     pub parent: u32,
     pub rule_idx: u32,
     pub static_non_inh_id: u32,
@@ -130,13 +130,13 @@ impl Default for ColdInherited {
         };
         let ctx = CalcContext::default();
         for (pid_raw, desc) in DESCRIPTORS.iter().enumerate() {
-            let StorageClass::ColdInh(slot_idx) = desc.storage_class() else {
+            if desc.storage_group != SG_COLD_INH_SUBARENA {
                 continue;
-            };
+            }
             let pid = PropertyId(pid_raw as u16);
             if let Some(cv) =
                 parse_computed_value(desc, initial_value_str(pid), &ctx, Rgba8::BLACK, &mut |_| 0)
-                && let Some(slot) = s.slots.get_mut(slot_idx as usize)
+                && let Some(slot) = s.slots.get_mut(desc.bit_offset as usize)
             {
                 *slot = ColdInhSlot::from_computed(cv);
             }

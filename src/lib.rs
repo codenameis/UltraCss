@@ -8,6 +8,7 @@ pub mod calc_linear;
 pub mod cascade;
 pub mod color;
 pub mod error;
+pub(crate) mod hash_index;
 pub mod i18n;
 pub mod invalidation;
 mod invalidation_map;
@@ -20,14 +21,20 @@ pub mod values;
 pub(crate) mod var_eval;
 
 pub use arena::{
-    ArenaPressure, ColdInherited, ComputedStyleRef, DAMAGE_COMPOSITE, DAMAGE_CONTAINER,
-    DAMAGE_LAYOUT, DAMAGE_NONE, DAMAGE_PAINT, FontFamilyIter, HANDLE_ID_MAX, NodeStyleHandle,
-    ShadowSlice, StyleArena,
+    ColdInherited, ComputedStyleRef, DAMAGE_COMPOSITE, DAMAGE_CONTAINER, DAMAGE_LAYOUT, DAMAGE_NONE,
+    DAMAGE_PAINT, FontFamilyIter, HANDLE_ID_MAX, NodeStyleHandle, PseudoEntry, RULE_NODE_UNSHARED,
+    RuleTreeNode, ShadowSlice, StyleArena,
 };
 pub use cascade::{CascadeStats, StyleEngine, has_layout_damage, prop_causes_layout};
 pub use color::{CssColor, Rgba8};
 pub use error::CssError;
-pub use values::ShadowLayer;
+pub use values::{
+    BasicShape, BgImageLayer, ColorStop, ComputedValue, ContentItem, CssLengthPct, FilterOp,
+    GradientSpec, GridTrackItem, RepeatCount, ShadowLayer, StepPosition, TimingFunction,
+    TrackSize, TransformOp, parse_bg_images, parse_clip_path, parse_content_list,
+    parse_filter_list, parse_gradient, parse_grid_track_list, parse_timing_functions,
+    parse_transform_list,
+};
 pub use i18n::{
     FontMetrics, FontMetricsProvider, NoopFontMetrics, WritingModeKey, format_counter,
     lookup_counter_style, resolve_logical_property,
@@ -37,10 +44,13 @@ pub use invalidation::{
     collect_mutations_closure_with_scratch,
 };
 pub use media::{ColorGamut, MediaActiveMask, MediaEnv, MediaType, PrefersContrast};
-pub use parser::{CascadeOrigin, InvalidationIndex, Stylesheet};
+pub use parser::{
+    CascadeOrigin, FontFaceRule, FontFaceSrc, ImportRule, InvalidationIndex, PropertySyntax,
+    RegisteredProperty, ScopeRule, SheetHandle, StyleSheetSet, Stylesheet, SyntaxComponent,
+    SyntaxMultiplier, SyntaxType, parse_font_face_src,
+};
 pub use registry::{PropertyId, lookup_longhand, lookup_shorthand, resolve_property_name};
 pub use selector::{
     AncestorBloom, AtomTable, ContainerSize, DomDirectionality, ElementView, HOST_LOCAL_ATOM_BIT,
-    PseudoState, SelectorPool, is_host_local_atom, matches_rfc4647_extended,
+    PseudoElement, PseudoState, SelectorPool, is_host_local_atom, matches_rfc4647_extended,
 };
-pub use values::ComputedValue;

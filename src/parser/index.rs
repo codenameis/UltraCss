@@ -1,5 +1,10 @@
+use super::decls::finalize_rule_decls_winner_first;
+use super::{CssRule, HEADER_NONE_IDX, RULE_FLAG_HAS_CUSTOM_PROPS, RuleFastHeader, Stylesheet};
+use crate::bytecode::DeclBlock;
+use crate::error::CssError;
 use crate::selector::{
-    PseudoElement, Selector, SelectorPool, SimpleOp, is_host_local_atom,
+    CascadeOrigin, PSEUDO_ELEMENT_SLOTS, PseudoElement, Selector, SelectorPool, SimpleOp,
+    is_host_local_atom, pack_cascade_key_with_origin,
 };
 
 /// Immutable Compressed Sparse Row (CSR) lookup table keyed by `atom_id` (`u32`).
@@ -98,6 +103,34 @@ impl CsrIndex {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CsrQueryKey<'a> {
+    pub(super) id_atom: u32,
+    pub(super) classes: &'a [u32],
+    pub(super) tag_atom: u32,
+}
+
+#[inline]
+pub(super) fn collect_from_csr_group(
+    by_id: &CsrIndex,
+    by_class: &CsrIndex,
+    by_tag: &CsrIndex,
+    universal: &[u32],
+    key: CsrQueryKey<'_>,
+    out: &mut Vec<u32>,
+) {
+    if key.id_atom != 0 {
+        out.extend_from_slice(by_id.get(key.id_atom));
+    }
+    for &cls in key.classes {
+        out.extend_from_slice(by_class.get(cls));
+    }
+    if key.tag_atom != 0 {
+        out.extend_from_slice(by_tag.get(key.tag_atom));
+    }
+    out.extend_from_slice(universal);
+}
+
 #[derive(Default)]
 pub(super) struct StagingRuleGroup {
     pub(super) id_pairs: Vec<(u32, u32)>,
@@ -109,18 +142,17 @@ pub(super) struct StagingRuleGroup {
 #[derive(Default)]
 pub(super) struct StagingBuckets {
     pub(super) normal: StagingRuleGroup,
-    pub(super) before: StagingRuleGroup,
-    pub(super) after: StagingRuleGroup,
+    pub(super) pseudos: [StagingRuleGroup; PSEUDO_ELEMENT_SLOTS],
     pub(super) structural: StagingRuleGroup,
     pub(super) decl_spans: Vec<(usize, usize)>,
     pub(super) decl_words: Vec<u32>,
 }
 
-pub(super) fn subject_pseudo_mask(sel: &Selector, pool: &SelectorPool) -> u16 {
+pub(super) fn subject_pseudo_mask(sel: &Selector, pool: &SelectorPool) -> u32 {
     let Some(rightmost) = pool.iter_compounds(sel).next() else {
         return 0;
     };
-    let mut mask = 0u16;
+    let mut mask = 0u32;
     for part in rightmost.iter_parts() {
         if let SimpleOp::PseudoFlag(flag) = part {
             mask |= flag;
@@ -240,14 +272,177 @@ pub(super) fn collect_attr_atoms(sel: &Selector, pool: &SelectorPool, out: &mut 
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PseudoRuleIndex {
+    pub(crate) by_id: CsrIndex,
+    pub(crate) by_class: CsrIndex,
+    pub(crate) by_tag: CsrIndex,
+    pub(crate) universal: Vec<u32>,
+}
+
+impl PseudoRuleIndex {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+            && self.by_class.is_empty()
+            && self.by_tag.is_empty()
+            && self.universal.is_empty()
+    }
+}
+
 #[inline]
 pub(super) fn group_for_pseudo(
     pe: PseudoElement,
     staging: &mut StagingBuckets,
 ) -> &mut StagingRuleGroup {
-    match pe {
-        PseudoElement::None => &mut staging.normal,
-        PseudoElement::Before => &mut staging.before,
-        PseudoElement::After => &mut staging.after,
+    match pe.slot_index() {
+        Some(slot) => &mut staging.pseudos[slot],
+        None => &mut staging.normal,
+    }
+}
+
+pub(super) fn finalize_pseudo_buckets(
+    pseudos: &mut [StagingRuleGroup; PSEUDO_ELEMENT_SLOTS],
+    atom_count: usize,
+    dst: &mut [PseudoRuleIndex; PSEUDO_ELEMENT_SLOTS],
+) {
+    for (src, bucket) in pseudos.iter_mut().zip(dst.iter_mut()) {
+        finalize_group(
+            src,
+            atom_count,
+            &mut bucket.by_id,
+            &mut bucket.by_class,
+            &mut bucket.by_tag,
+            &mut bucket.universal,
+        );
+    }
+}
+
+impl Stylesheet {
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn flush_qualified_decls(
+        &mut self,
+        selectors: &[Selector],
+        has_valid_selector: bool,
+        word_start: usize,
+        custom_start: usize,
+        origin: CascadeOrigin,
+        layer_order: u16,
+        media_idx: Option<u16>,
+        container_idx: Option<u16>,
+        scope_idx: Option<u16>,
+        staging: &mut StagingBuckets,
+    ) {
+        if self.pool.words.len() == word_start && self.custom_decls.len() == custom_start {
+            return;
+        }
+        let mut flags = 0u16;
+        let (word_len, custom_len, normal_mask, imp_mask) = if has_valid_selector {
+            let fin = finalize_rule_decls_winner_first(
+                &mut self.pool,
+                word_start,
+                &mut self.custom_decls,
+                custom_start,
+                &mut flags,
+                &mut staging.decl_spans,
+                &mut staging.decl_words,
+            );
+            if fin.truncated {
+                self.diagnostics.push(CssError::Syntax {
+                    offset: 0,
+                    reason: "rule declaration count exceeded u16 capacity",
+                });
+            }
+            (fin.word_len, fin.custom_len, fin.normal_mask, fin.imp_mask)
+        } else {
+            self.pool.words.truncate(word_start);
+            self.custom_decls.truncate(custom_start);
+            (0, 0, [0u64; 8], [0u64; 8])
+        };
+        if custom_len > 0 {
+            flags |= RULE_FLAG_HAS_CUSTOM_PROPS;
+        }
+
+        if (word_len > 0 || custom_len > 0) && has_valid_selector {
+            let word_start_u32 = u32::try_from(word_start).unwrap_or(u32::MAX);
+            let custom_start_u32 = u32::try_from(custom_start).unwrap_or(u32::MAX);
+            for &sel in selectors {
+                if !sel.valid {
+                    continue;
+                }
+                let source_order = self.next_source_order;
+                self.next_source_order = self.next_source_order.saturating_add(1);
+                let rule_idx = u32::try_from(self.rules.len()).unwrap_or(u32::MAX);
+                let spec = sel.specificity;
+                let pe = sel.pseudo_element;
+                let bloom_lo = sel.required_bloom as u64;
+                let bloom_hi = (sel.required_bloom >> 64) as u64;
+                let full_pseudo_mask = subject_pseudo_mask(&sel, &self.selector_pool);
+                let pseudo_mask = (full_pseudo_mask & 0xFFFF) as u16;
+                let pseudo_mask_hi = (full_pseudo_mask >> 16) as u16;
+                collect_attr_atoms(&sel, &self.selector_pool, &mut self.attr_selector_atoms);
+                self.rule_headers.push(RuleFastHeader {
+                    bloom_lo,
+                    pseudo_mask,
+                    flags,
+                    media_idx: media_idx.unwrap_or(HEADER_NONE_IDX),
+                    container_idx: container_idx.unwrap_or(HEADER_NONE_IDX),
+                });
+                self.rule_pseudo_mask_hi.push(pseudo_mask_hi);
+                self.rule_bloom_hi.push(bloom_hi);
+                self.rule_normal_masks.push(normal_mask);
+                self.rule_imp_masks.push(imp_mask);
+                let rule = CssRule {
+                    selector: sel,
+                    decls: DeclBlock {
+                        word_start: word_start_u32,
+                        word_len,
+                    },
+                    custom_start: custom_start_u32,
+                    custom_len,
+                    origin,
+                    layer_order,
+                    source_order,
+                    media_idx,
+                    container_idx,
+                    scope_idx,
+                    flags,
+                    cascade_normal_key: pack_cascade_key_with_origin(
+                        false,
+                        origin,
+                        layer_order,
+                        spec,
+                        source_order,
+                    ),
+                    cascade_imp_key: pack_cascade_key_with_origin(
+                        true,
+                        origin,
+                        layer_order,
+                        spec,
+                        source_order,
+                    ),
+                };
+                self.index_rule(rule_idx, pe, &rule.selector, staging);
+                if scope_idx.is_some() {
+                    self.scoped_rule_indices.push(rule_idx);
+                }
+                self.rules.push(rule);
+            }
+        }
+    }
+
+    fn index_rule(
+        &mut self,
+        rule_idx: u32,
+        pe: PseudoElement,
+        sel: &Selector,
+        staging: &mut StagingBuckets,
+    ) {
+        self.invalidation.record_selector(sel, &self.selector_pool);
+        if sel.uses_structural {
+            index_rule_into_group(rule_idx, sel, &self.selector_pool, &mut staging.structural);
+        }
+        let group = group_for_pseudo(pe, staging);
+        index_rule_into_group(rule_idx, sel, &self.selector_pool, group);
     }
 }

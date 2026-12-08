@@ -1,7 +1,12 @@
 use crate::calc::CalcContext;
 use crate::color::Rgba8;
 use crate::i18n::FontMetrics;
-use crate::registry::{GrammarId, PROP_BOX_SHADOW, PropertyId, StorageClass, descriptor, initial_value_str};
+use crate::registry::{
+    FLAG_INHERITED, GrammarId, PROP_BOX_SHADOW, PropertyId, SG_COLD_BASE,
+    SG_COLD_INH_SUBARENA, SG_HOT_INH_BITFIELD, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR,
+    SG_HOT_NON_INH_BITFIELD, SG_HOT_NON_INH_SCALAR, descriptor, initial_value_str,
+};
+use crate::selector::{PSEUDO_ELEMENT_SLOTS, PseudoElement};
 use crate::values::serialize_computed_value_with_shadows;
 use crate::values::{ComputedValue, ShadowLayer, parse_computed_value};
 
@@ -21,17 +26,6 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<StyleArena>();
 };
-
-/// Memory compaction pressure snapshot reported by [`StyleArena::pressure`] for host-scheduled GC.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ArenaPressure {
-    pub live_nodes: usize,
-    pub total_slab_entries: usize,
-    pub compaction_recommended: bool,
-}
-
-const COMPACTION_MIN_SLAB_ENTRIES: usize = 4096;
-const COMPACTION_RATIO_FACTOR: usize = 8;
 
 /// Sparse hash-consed style arena holding deduplicated Hot, Cold, CustomEnv, RuleTree, Shadow,
 /// FontFamily, String, and pseudo-element records behind 12-byte [`NodeStyleHandle`]s.
@@ -54,8 +48,8 @@ pub struct StyleArena {
     pub(crate) shadow_spans: Vec<(u32, u16)>,
     pub(crate) length_pcts: Vec<(f32, f32)>,
     pub(crate) pseudo_pairs: Vec<(u32, u32)>,
-    pub(crate) before_nodes: Vec<PseudoEntry>,
-    pub(crate) after_nodes: Vec<PseudoEntry>,
+    pub(crate) pseudo_nodes: [Vec<PseudoEntry>; PSEUDO_ELEMENT_SLOTS],
+    pub(crate) pseudo_state_hi: Vec<u16>,
     pub(crate) rule_nodes: Vec<RuleTreeNode>,
     pub(crate) string_index: BucketIndex,
     pub(crate) inh_index: BucketIndex,
@@ -100,8 +94,8 @@ impl StyleArena {
             shadow_spans: Vec::new(),
             length_pcts: Vec::new(),
             pseudo_pairs: Vec::new(),
-            before_nodes: Vec::new(),
-            after_nodes: Vec::new(),
+            pseudo_nodes: Default::default(),
+            pseudo_state_hi: Vec::new(),
             rule_nodes: Vec::with_capacity(32),
             string_index: BucketIndex::default(),
             inh_index: BucketIndex::default(),
@@ -216,23 +210,50 @@ impl StyleArena {
         id
     }
 
-    pub(crate) fn push_pseudo_unsorted(&mut self, is_before: bool, node_id: u32, inh_id: u32, non_inh_id: u32) {
-        let pair_idx = self.intern_pseudo_pair(inh_id, non_inh_id);
-        let entry = PseudoEntry { node_id, pair_idx };
-        if is_before {
-            self.before_nodes.push(entry);
-        } else {
-            self.after_nodes.push(entry);
+    #[inline]
+    pub fn node_pseudo_state(&self, node_id: usize) -> u32 {
+        let lo = self
+            .handles
+            .get(node_id)
+            .map_or(0, |h| u32::from(h.pseudo_state()));
+        let hi = self.pseudo_state_hi.get(node_id).copied().unwrap_or(0);
+        lo | (u32::from(hi) << 16)
+    }
+
+    pub(crate) fn set_node_pseudo_state_hi(&mut self, node_id: usize, hi: u16) {
+        if hi == 0 && self.pseudo_state_hi.is_empty() {
+            return;
         }
+        if node_id >= self.pseudo_state_hi.len() {
+            if hi == 0 {
+                return;
+            }
+            self.pseudo_state_hi
+                .resize(self.handles.len().max(node_id + 1), 0);
+        }
+        self.pseudo_state_hi[node_id] = hi;
+    }
+
+    pub(crate) fn push_pseudo_unsorted(
+        &mut self,
+        pseudo: PseudoElement,
+        node_id: u32,
+        inh_id: u32,
+        non_inh_id: u32,
+    ) {
+        let Some(slot) = pseudo.slot_index() else {
+            return;
+        };
+        let pair_idx = self.intern_pseudo_pair(inh_id, non_inh_id);
+        self.pseudo_nodes[slot].push(PseudoEntry { node_id, pair_idx });
     }
 
     pub(crate) fn sort_pseudos(&mut self) {
-        self.before_nodes.sort_unstable_by_key(|e| e.node_id);
-        self.after_nodes.sort_unstable_by_key(|e| e.node_id);
-        self.before_nodes.dedup_by_key(|e| e.node_id);
-        self.after_nodes.dedup_by_key(|e| e.node_id);
-        self.before_nodes.shrink_to_fit();
-        self.after_nodes.shrink_to_fit();
+        for list in &mut self.pseudo_nodes {
+            list.sort_unstable_by_key(|e| e.node_id);
+            list.dedup_by_key(|e| e.node_id);
+            list.shrink_to_fit();
+        }
         self.hot_inherited.shrink_to_fit();
         self.hot_non_inherited.shrink_to_fit();
         self.cold_inherited.shrink_to_fit();
@@ -259,41 +280,61 @@ impl StyleArena {
         self.shrink_indexes();
     }
 
-    pub(crate) fn record_pseudo(&mut self, is_before: bool, node_id: u32, inh_id: u32, non_inh_id: u32) {
+    pub(crate) fn record_pseudo(
+        &mut self,
+        pseudo: PseudoElement,
+        node_id: u32,
+        inh_id: u32,
+        non_inh_id: u32,
+    ) {
+        let Some(slot) = pseudo.slot_index() else {
+            return;
+        };
         let pair_idx = self.intern_pseudo_pair(inh_id, non_inh_id);
         let entry = PseudoEntry { node_id, pair_idx };
-        let target = if is_before {
-            &mut self.before_nodes
-        } else {
-            &mut self.after_nodes
-        };
+        let target = &mut self.pseudo_nodes[slot];
         match target.binary_search_by_key(&node_id, |e| e.node_id) {
             Ok(pos) => target[pos] = entry,
             Err(pos) => target.insert(pos, entry),
         }
     }
 
-    pub(crate) fn remove_pseudo(&mut self, is_before: bool, node_id: u32) {
-        let target = if is_before {
-            &mut self.before_nodes
-        } else {
-            &mut self.after_nodes
+    pub(crate) fn remove_pseudo(&mut self, pseudo: PseudoElement, node_id: u32) {
+        let Some(slot) = pseudo.slot_index() else {
+            return;
         };
+        let target = &mut self.pseudo_nodes[slot];
         if let Ok(pos) = target.binary_search_by_key(&node_id, |e| e.node_id) {
             target.remove(pos);
         }
     }
 
     #[inline]
-    pub fn pseudo_style(&self, is_before: bool, node_id: u32) -> Option<(u32, u32)> {
-        let list = if is_before {
-            &self.before_nodes
-        } else {
-            &self.after_nodes
-        };
+    pub fn pseudo_style(&self, pseudo: PseudoElement, node_id: u32) -> Option<(u32, u32)> {
+        let slot = pseudo.slot_index()?;
+        let list = &self.pseudo_nodes[slot];
         let pos = list.binary_search_by_key(&node_id, |e| e.node_id).ok()?;
         let pair_idx = list.get(pos)?.pair_idx as usize;
         self.pseudo_pairs.get(pair_idx).copied()
+    }
+
+    #[inline]
+    pub fn computed_pseudo_style(
+        &self,
+        node_id: usize,
+        pseudo: PseudoElement,
+    ) -> Option<ComputedStyleRef<'_>> {
+        let handle = *self.handles.get(node_id)?;
+        let (pi, pni) = self.pseudo_style(pseudo, node_id as u32)?;
+        let p_handle = handle.with_ids(pi, pni).ok()?;
+        Some(ComputedStyleRef {
+            arena: self,
+            node_id: None,
+            inherited_id: pi,
+            non_inherited_id: pni,
+            handle: p_handle,
+            pseudo_state_hi: (self.node_pseudo_state(node_id) >> 16) as u16,
+        })
     }
 
     #[inline]
@@ -305,6 +346,7 @@ impl StyleArena {
             inherited_id: handle.inherited_id(),
             non_inherited_id: handle.non_inherited_id(),
             handle,
+            pseudo_state_hi: (self.node_pseudo_state(node_id) >> 16) as u16,
         })
     }
 
@@ -324,40 +366,41 @@ impl StyleArena {
         let Some(desc) = descriptor(pid) else {
             return ComputedValue::Auto;
         };
-        match desc.storage_class() {
-            StorageClass::HotInhKw | StorageClass::HotInhI18n => {
+        match desc.storage_group {
+            SG_HOT_INH_BITFIELD | SG_HOT_INH_I18N => {
                 let Some(rec) = self.hot_inherited.get(inh_id as usize) else {
                     return ComputedValue::Keyword(0);
                 };
                 ComputedValue::Keyword(rec.get_keyword(desc))
             }
-            StorageClass::HotNonInhKw => {
+            SG_HOT_NON_INH_BITFIELD => {
                 let Some(rec) = self.hot_non_inherited.get(non_inh_id as usize) else {
                     return ComputedValue::Keyword(0);
                 };
                 ComputedValue::Keyword(rec.get_keyword(desc))
             }
-            StorageClass::HotInhScalar(slot) => self
+            SG_HOT_INH_SCALAR => self
                 .hot_inherited
                 .get(inh_id as usize)
-                .and_then(|rec| self.get_inh_scalar(rec, slot as usize))
+                .and_then(|rec| self.get_inh_scalar(rec, desc.bit_width as usize))
                 .unwrap_or(ComputedValue::Auto),
-            StorageClass::HotNonInhScalar(slot) => self
+            SG_HOT_NON_INH_SCALAR => self
                 .hot_non_inherited
                 .get(non_inh_id as usize)
-                .and_then(|rec| self.get_non_inh_scalar(rec, slot as usize))
+                .and_then(|rec| self.get_non_inh_scalar(rec, desc.bit_width as usize))
                 .unwrap_or(ComputedValue::Auto),
-            StorageClass::ColdInh(slot) => {
+            SG_COLD_INH_SUBARENA => {
                 let cid = self
                     .hot_inherited
                     .get(inh_id as usize)
                     .map_or(0, |r| r.cold_inh_id);
                 self.get_cold_inherited(cid)
-                    .get_slot(slot as usize)
+                    .get_slot(desc.bit_offset as usize)
                     .unwrap_or(ComputedValue::Normal)
             }
-            StorageClass::ColdGroup { group, inherited } => {
-                let (mask, off) = if inherited {
+            sg => {
+                let group = sg.saturating_sub(SG_COLD_BASE) as usize;
+                let (mask, off) = if (desc.flags & FLAG_INHERITED) != 0 {
                     self.hot_inherited
                         .get(inh_id as usize)
                         .map_or((0, 0), |r| (r.cold_active_mask, r.cold_pool_offset))
@@ -366,7 +409,7 @@ impl StyleArena {
                         .get(non_inh_id as usize)
                         .map_or((0, 0), |r| (r.cold_active_mask, r.cold_pool_offset))
                 };
-                if let Some(cv) = self.read_cold_value(mask, off, group as usize, desc.bit_offset) {
+                if let Some(cv) = self.read_cold_value(mask, off, group, desc.bit_offset) {
                     return cv;
                 }
                 let init_str = initial_value_str(pid);
@@ -403,7 +446,7 @@ impl StyleArena {
         let Some(desc) = descriptor(PROP_BOX_SHADOW) else {
             return ShadowSlice::Empty;
         };
-        let StorageClass::ColdGroup { group, .. } = desc.storage_class() else {
+        let Some(group) = desc.storage_group.checked_sub(SG_COLD_BASE) else {
             return ShadowSlice::Empty;
         };
         match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group as usize, desc.bit_offset) {
@@ -424,10 +467,8 @@ impl StyleArena {
     pub fn box_shadow(&self, non_inh_id: u32) -> Option<ShadowLayer> {
         let rec = self.hot_non_inherited.get(non_inh_id as usize)?;
         let desc = descriptor(PROP_BOX_SHADOW)?;
-        let StorageClass::ColdGroup { group, .. } = desc.storage_class() else {
-            return None;
-        };
-        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group as usize, desc.bit_offset)? {
+        let group = desc.storage_group.checked_sub(SG_COLD_BASE)? as usize;
+        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group, desc.bit_offset)? {
             ComputedValue::Shadow(layer) => Some(layer),
             ComputedValue::ShadowList(id) => self.get_shadow_list(id).first().copied(),
             ComputedValue::InternedText(tid) => {
@@ -439,26 +480,6 @@ impl StyleArena {
 
     pub fn box_shadow_layers(&self, non_inh_id: u32) -> ShadowSlice<'_> {
         self.box_shadow_slice(non_inh_id)
-    }
-
-    /// Returns an O(1) allocation-free compaction telemetry snapshot so callers can trigger
-    /// [`StyleArena::compact_live`] safely between frames or on route transitions.
-    #[inline]
-    pub fn pressure(&self) -> ArenaPressure {
-        let live_nodes = self.handles.len();
-        let total_slab_entries = self.hot_inherited.len()
-            + self.hot_non_inherited.len()
-            + self.string_spans.len()
-            + self.custom_envs.len()
-            + self.shadow_spans.len()
-            + self.rule_nodes.len();
-        let compaction_recommended = total_slab_entries >= COMPACTION_MIN_SLAB_ENTRIES
-            && total_slab_entries > live_nodes.saturating_mul(COMPACTION_RATIO_FACTOR);
-        ArenaPressure {
-            live_nodes,
-            total_slab_entries,
-            compaction_recommended,
-        }
     }
 
     pub fn compact_live(&mut self) {

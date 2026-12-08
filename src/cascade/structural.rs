@@ -4,8 +4,8 @@ use crate::error::CssError;
 use crate::i18n::FontMetricsProvider;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
 use crate::media::{MediaActiveMask, MediaEnv};
-use crate::parser::{RULE_FLAG_HAS_IMPORTANT, Stylesheet};
-use crate::selector::{AncestorBloom, ElementView, PseudoElement, matches_selector};
+use crate::parser::{HEADER_NONE_IDX, RULE_FLAG_HAS_IMPORTANT, Stylesheet};
+use crate::selector::{AncestorBloom, ElementView, PSEUDO_ELEMENT_SLOTS, PseudoElement};
 
 use super::ancestor_chain::{AncestorChainTable, UNSHARED_CHAIN_ID};
 use super::apply::apply_cascade;
@@ -14,7 +14,8 @@ use super::container::{
     ContainerCtx, ContainerEvalState, is_rule_container_active,
     resolve_element_container_state_into,
 };
-use super::container_index::CONTAINER_BITSET_WORDS;
+use super::container_index::{CONTAINER_BITSET_WORDS, ContainerIntervalIndex};
+use super::scope::{evaluate_rule_scope_and_match, sort_ordered_rules};
 use super::{CascadeRuleEntry, StyleEngine};
 
 #[inline]
@@ -31,6 +32,42 @@ pub(super) fn has_pool_importance(pool: &DeclarationPool, important: bool) -> bo
 }
 
 #[expect(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn passes_rule_fast_header(
+    sheet: &Stylesheet,
+    rule_idx: u32,
+    bloom_lo: u64,
+    bloom_hi: u64,
+    elem_pseudo_lo: u16,
+    elem_pseudo_hi: u16,
+    media_mask: &MediaActiveMask,
+    bloom_rejected: Option<&mut u64>,
+) -> bool {
+    let idx = rule_idx as usize;
+    let Some(hdr) = sheet.rule_headers.get(idx) else {
+        return false;
+    };
+    if hdr.media_idx != HEADER_NONE_IDX && !media_mask.is_active(Some(hdr.media_idx)) {
+        return false;
+    }
+    if (hdr.pseudo_mask & elem_pseudo_lo) != hdr.pseudo_mask {
+        return false;
+    }
+    let pm_hi = sheet.rule_pseudo_mask_hi.get(idx).copied().unwrap_or(0);
+    if (pm_hi & elem_pseudo_hi) != pm_hi {
+        return false;
+    }
+    let rb_hi = sheet.rule_bloom_hi.get(idx).copied().unwrap_or(0);
+    if (hdr.bloom_lo & bloom_lo) != hdr.bloom_lo || (rb_hi & bloom_hi) != rb_hi {
+        if let Some(stat) = bloom_rejected {
+            *stat += 1;
+        }
+        return false;
+    }
+    true
+}
+
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compute_structural_sig<'a, E: ElementView<'a>>(
     scratch: &mut Vec<u32>,
     elem: E,
@@ -41,38 +78,58 @@ pub(super) fn compute_structural_sig<'a, E: ElementView<'a>>(
     c_state: &ContainerEvalState,
     elem_containers: &[(ContainerCtx, u32, u32)],
 ) -> u64 {
-    if !sheet.has_structural_rules() {
+    if !sheet.has_structural_rules() && !sheet.has_scoped_rules() {
         return 0;
     }
     scratch.clear();
-    sheet.collect_structural_candidates_into(
-        elem.id_atom(),
-        elem.class_atoms(),
-        elem.tag_atom(),
-        scratch,
-    );
+    if sheet.has_structural_rules() {
+        sheet.collect_structural_candidates_into(
+            elem.id_atom(),
+            elem.class_atoms(),
+            elem.tag_atom(),
+            scratch,
+        );
+    }
+    if sheet.has_scoped_rules() {
+        scratch.extend_from_slice(&sheet.scoped_rule_indices);
+    }
     if scratch.len() > 1 {
         scratch.sort_unstable();
         scratch.dedup();
     }
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mut matched_cnt = 0u64;
+    let bloom_lo = bloom.low();
+    let bloom_hi = bloom.high();
+    let pseudo_raw = elem.pseudo_state().0;
+    let elem_pseudo_lo = (pseudo_raw & 0xFFFF) as u16;
+    let elem_pseudo_hi = (pseudo_raw >> 16) as u16;
     for &rule_idx in scratch.iter() {
+        if !passes_rule_fast_header(
+            sheet,
+            rule_idx,
+            bloom_lo,
+            bloom_hi,
+            elem_pseudo_lo,
+            elem_pseudo_hi,
+            media_mask,
+            None,
+        ) {
+            continue;
+        }
         let Some(rule) = sheet.rules.get(rule_idx as usize) else {
             continue;
         };
-        if !media_mask.is_active(rule.media_idx) || !bloom.might_contain(rule.selector.required_bloom)
-        {
-            continue;
-        }
         if rule.container_idx.is_some()
             && !is_rule_container_active(rule.container_idx, sheet, arena, c_state, elem_containers)
         {
             continue;
         }
-        if matches_selector(&sheet.selector_pool, &rule.selector, elem, bloom) {
+        if let Some(prox) =
+            evaluate_rule_scope_and_match(rule.scope_idx, &rule.selector, elem, bloom, sheet)
+        {
             matched_cnt += 1;
-            h ^= u64::from(rule_idx) + 1;
+            h ^= (u64::from(rule_idx) + 1) ^ (u64::from(prox) << 32);
             h = h.wrapping_mul(0x0100_0000_01B3);
         }
     }
@@ -85,28 +142,20 @@ pub(super) fn compute_structural_sig<'a, E: ElementView<'a>>(
 
 pub(crate) fn sync_node_pseudos(
     node_id: usize,
-    before_pair: Option<(u32, u32)>,
-    after_pair: Option<(u32, u32)>,
+    pairs: &[Option<(u32, u32)>; PSEUDO_ELEMENT_SLOTS],
     diff_changes: bool,
     arena: &mut StyleArena,
 ) {
-    if let Some((bi, bni)) = before_pair {
-        if diff_changes {
-            arena.record_pseudo(true, node_id as u32, bi, bni);
-        } else {
-            arena.push_pseudo_unsorted(true, node_id as u32, bi, bni);
+    for (slot_idx, &pe) in PseudoElement::ALL_GENERATED.iter().enumerate() {
+        if let Some((pi, pni)) = pairs[slot_idx] {
+            if diff_changes {
+                arena.record_pseudo(pe, node_id as u32, pi, pni);
+            } else {
+                arena.push_pseudo_unsorted(pe, node_id as u32, pi, pni);
+            }
+        } else if diff_changes {
+            arena.remove_pseudo(pe, node_id as u32);
         }
-    } else if diff_changes {
-        arena.remove_pseudo(true, node_id as u32);
-    }
-    if let Some((ai, ani)) = after_pair {
-        if diff_changes {
-            arena.record_pseudo(false, node_id as u32, ai, ani);
-        } else {
-            arena.push_pseudo_unsorted(false, node_id as u32, ai, ani);
-        }
-    } else if diff_changes {
-        arena.remove_pseudo(false, node_id as u32);
     }
 }
 
@@ -114,6 +163,7 @@ pub(crate) fn intern_ancestor_chain_for_parent<'a, E: ElementView<'a>>(
     parent: E,
     table: &mut AncestorChainTable,
     container_ancestors_buf: &mut Vec<(ContainerCtx, u32, u32)>,
+    c_index: &ContainerIntervalIndex,
     sheet: &Stylesheet,
     env: &MediaEnv,
     arena: &StyleArena,
@@ -147,6 +197,7 @@ pub(crate) fn intern_ancestor_chain_for_parent<'a, E: ElementView<'a>>(
             resolve_element_container_state_into(
                 a,
                 sheet,
+                c_index,
                 arena,
                 arena.root_font_px,
                 env.viewport_w,
@@ -286,25 +337,42 @@ impl StyleEngine {
         media_mask: &MediaActiveMask,
         metrics: &dyn FontMetricsProvider,
         arena: &mut StyleArena,
-        is_before: bool,
+        pe: PseudoElement,
     ) -> Result<Option<(u32, u32)>, CssError> {
-        self.collect_pseudo_candidates(elem, sheet, is_before);
+        if !sheet.has_pseudo_rules(pe) {
+            return Ok(None);
+        }
+        self.collect_pseudo_candidates(elem, sheet, pe);
         if self.scratch.pseudo_indices.is_empty() {
             return Ok(None);
         }
         self.scratch.ordered_rules.clear();
         self.scratch.clear_inline();
         let len = self.scratch.pseudo_indices.len();
+        let bloom_lo = bloom.low();
+        let bloom_hi = bloom.high();
+        let pseudo_raw = elem.pseudo_state().0;
+        let elem_pseudo_lo = (pseudo_raw & 0xFFFF) as u16;
+        let elem_pseudo_hi = (pseudo_raw >> 16) as u16;
         for i in 0..len {
             let Some(&rule_idx) = self.scratch.pseudo_indices.get(i) else {
                 continue;
             };
+            if !passes_rule_fast_header(
+                sheet,
+                rule_idx,
+                bloom_lo,
+                bloom_hi,
+                elem_pseudo_lo,
+                elem_pseudo_hi,
+                media_mask,
+                None,
+            ) {
+                continue;
+            }
             let Some(rule) = sheet.rules.get(rule_idx as usize) else {
                 continue;
             };
-            if !media_mask.is_active(rule.media_idx) {
-                continue;
-            }
             if rule.container_idx.is_some()
                 && !is_rule_container_active(
                     rule.container_idx,
@@ -319,7 +387,9 @@ impl StyleEngine {
             if !bloom.might_contain(rule.selector.required_bloom) {
                 continue;
             }
-            if matches_selector(&sheet.selector_pool, &rule.selector, elem, bloom) {
+            if let Some(scope_prox) =
+                evaluate_rule_scope_and_match(rule.scope_idx, &rule.selector, elem, bloom, sheet)
+            {
                 self.scratch.ordered_rules.push(CascadeRuleEntry {
                     key: rule.cascade_normal_key,
                     rule_idx,
@@ -327,6 +397,7 @@ impl StyleEngine {
                     origin: rule.origin,
                     layer_order: rule.layer_order,
                     is_inline: false,
+                    scope_proximity: scope_prox,
                 });
                 if (rule.flags & RULE_FLAG_HAS_IMPORTANT) != 0 {
                     self.scratch.ordered_rules.push(CascadeRuleEntry {
@@ -336,6 +407,7 @@ impl StyleEngine {
                         origin: rule.origin,
                         layer_order: rule.layer_order,
                         is_inline: false,
+                        scope_proximity: scope_prox,
                     });
                 }
             }
@@ -343,9 +415,7 @@ impl StyleEngine {
         if self.scratch.ordered_rules.is_empty() {
             return Ok(None);
         }
-        self.scratch
-            .ordered_rules
-            .sort_unstable_by_key(|r| core::cmp::Reverse(r.key));
+        sort_ordered_rules(&mut self.scratch.ordered_rules);
 
         let (pi, pni, _) = apply_cascade(
             &mut self.scratch,
@@ -358,10 +428,16 @@ impl StyleEngine {
             c_state.cq_dims,
             sheet,
             env,
+            media_mask,
             metrics,
             arena,
         )?;
-        Ok(is_content_active(arena, pni).then_some((pi, pni)))
+        let active = match pe {
+            PseudoElement::Before | PseudoElement::After => is_content_active(arena, pni),
+            PseudoElement::Placeholder | PseudoElement::Selection | PseudoElement::Backdrop => true,
+            PseudoElement::None => false,
+        };
+        Ok(active.then_some((pi, pni)))
     }
 
     pub(super) fn collect_candidates<'a, E: ElementView<'a>>(
@@ -385,14 +461,9 @@ impl StyleEngine {
         &mut self,
         elem: E,
         sheet: &Stylesheet,
-        is_before: bool,
+        pe: PseudoElement,
     ) {
         self.scratch.pseudo_indices.clear();
-        let pe = if is_before {
-            PseudoElement::Before
-        } else {
-            PseudoElement::After
-        };
         sheet.collect_rule_candidates_into(
             pe,
             elem.id_atom(),

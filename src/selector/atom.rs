@@ -1,4 +1,4 @@
-use crate::arena::index::{BucketIndex, hash_bytes};
+use crate::hash_index::{BucketIndex, hash_bytes};
 
 /// High-bit tag identifying host-local DOM atoms absent from the frozen CSS `Stylesheet`.
 /// Host-local atoms never match any rule in a stylesheet while preserving exact tag identity

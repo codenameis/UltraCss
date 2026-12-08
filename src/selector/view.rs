@@ -3,28 +3,37 @@ use super::bloom::AncestorBloom;
 /// Interactive pseudo-state bitflags tracked per DOM node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct PseudoState(pub u16);
+pub struct PseudoState(pub u32);
 
 impl PseudoState {
-    pub const HOVER: u16 = 1 << 0;
-    pub const ACTIVE: u16 = 1 << 1;
-    pub const FOCUS: u16 = 1 << 2;
-    pub const FOCUS_VISIBLE: u16 = 1 << 3;
-    pub const DISABLED: u16 = 1 << 4;
-    pub const CHECKED: u16 = 1 << 5;
-    pub const FOCUS_WITHIN: u16 = 1 << 6;
-    pub const ENABLED: u16 = 1 << 7;
-    pub const LINK: u16 = 1 << 8;
-    pub const VISITED: u16 = 1 << 9;
-    pub const RTL: u16 = 1 << 10;
+    pub const HOVER: u32 = 1 << 0;
+    pub const ACTIVE: u32 = 1 << 1;
+    pub const FOCUS: u32 = 1 << 2;
+    pub const FOCUS_VISIBLE: u32 = 1 << 3;
+    pub const DISABLED: u32 = 1 << 4;
+    pub const CHECKED: u32 = 1 << 5;
+    pub const FOCUS_WITHIN: u32 = 1 << 6;
+    pub const ENABLED: u32 = 1 << 7;
+    pub const LINK: u32 = 1 << 8;
+    pub const VISITED: u32 = 1 << 9;
+    pub const RTL: u32 = 1 << 10;
+    pub const PLACEHOLDER_SHOWN: u32 = 1 << 11;
+    pub const INDETERMINATE: u32 = 1 << 12;
+    pub const READ_ONLY: u32 = 1 << 13;
+    pub const READ_WRITE: u32 = 1 << 14;
+    pub const REQUIRED: u32 = 1 << 15;
+    pub const VALID: u32 = 1 << 16;
+    pub const INVALID: u32 = 1 << 17;
+    pub const OPEN: u32 = 1 << 18;
+    pub const MODAL: u32 = 1 << 19;
 
     #[inline(always)]
-    pub const fn has(self, flag: u16) -> bool {
+    pub const fn has(self, flag: u32) -> bool {
         (self.0 & flag) != 0
     }
 
     #[inline(always)]
-    pub fn set(&mut self, flag: u16, on: bool) {
+    pub fn set(&mut self, flag: u32, on: bool) {
         if on {
             self.0 |= flag;
         } else {
@@ -87,48 +96,34 @@ pub trait ElementView<'a>: Copy {
     fn sibling_count(self) -> usize;
 
     fn type_index(self) -> usize {
-        const MAX_SIBLING_SCAN: usize = 65_536;
         let tag = self.tag_atom();
         let mut count = 1usize;
         let mut cur = self.prev_sibling();
-        let mut steps = 0usize;
-        while let Some(s) = cur
-            && steps < MAX_SIBLING_SCAN
-        {
+        while let Some(s) = cur {
             if s.tag_atom() == tag {
                 count += 1;
             }
             cur = s.prev_sibling();
-            steps += 1;
         }
         count
     }
 
     fn type_sibling_count(self) -> usize {
-        const MAX_SIBLING_SCAN: usize = 65_536;
         let tag = self.tag_atom();
         let mut count = 1usize;
         let mut cur = self.prev_sibling();
-        let mut steps = 0usize;
-        while let Some(s) = cur
-            && steps < MAX_SIBLING_SCAN
-        {
+        while let Some(s) = cur {
             if s.tag_atom() == tag {
                 count += 1;
             }
             cur = s.prev_sibling();
-            steps += 1;
         }
         let mut next = self.next_sibling();
-        steps = 0;
-        while let Some(s) = next
-            && steps < MAX_SIBLING_SCAN
-        {
+        while let Some(s) = next {
             if s.tag_atom() == tag {
                 count += 1;
             }
             next = s.next_sibling();
-            steps += 1;
         }
         count
     }

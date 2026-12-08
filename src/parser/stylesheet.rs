@@ -1,24 +1,26 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use super::decls::{
-    finalize_rule_decls_winner_first, find_matching_brace, scan_decl_or_nested, scan_prelude_end,
-    skip_ws, split_declaration_with_tokens, strip_comments,
+    find_matching_brace, scan_decl_or_nested, scan_prelude_end, skip_ws,
+    split_declaration_with_tokens, strip_comments,
 };
 use super::index::{
-    StagingBuckets, collect_attr_atoms, finalize_group, group_for_pseudo, index_rule_into_group,
-    subject_pseudo_mask,
+    CsrQueryKey, PseudoRuleIndex, StagingBuckets, collect_from_csr_group, finalize_group,
+    finalize_pseudo_buckets,
 };
+use super::nesting::resolve_nested_selector;
 use super::{
-    ContainerRule, CsrIndex, CssRule, CustomDecl, FontFaceRule, HEADER_NONE_IDX, KeyframesRule,
-    MAX_PARSE_DEPTH, RULE_FLAG_HAS_CUSTOM_PROPS, RuleFastHeader,
+    ContainerRule, CsrIndex, CssRule, CustomDecl, FontFaceRule, ImportRule, KeyframesRule,
+    MAX_PARSE_DEPTH, RegisteredProperty, RuleFastHeader, ScopeRule,
 };
 use crate::bytecode::{DeclBlock, DeclarationPool, ValueTag};
-use crate::cascade::container_index::ContainerIntervalIndex;
 use crate::error::CssError;
-use crate::invalidation::InvalidationMap;
-use crate::media::{MediaActiveMask, MediaEnv, eval_media_query};
+use crate::invalidation_map::InvalidationMap;
+use crate::media::{MediaActiveMask, MediaEnv, MediaQueryEntry, eval_media_query};
 use crate::registry::{PropertyId, props};
 use crate::selector::{
-    AtomTable, CascadeOrigin, PseudoElement, Selector, UNLAYERED_LAYER,
-    pack_cascade_key_with_origin, parse_selector_list_into,
+    AtomTable, CascadeOrigin, PSEUDO_ELEMENT_SLOTS, PseudoElement, UNLAYERED_LAYER,
+    parse_selector_list_into,
 };
 use crate::tokenizer::Token;
 use crate::values::{compile_declaration, parse_font_family_list};
@@ -32,29 +34,28 @@ pub struct Stylesheet {
     pub(crate) pool: DeclarationPool,
     pub(crate) rules: Vec<CssRule>,
     pub(crate) rule_headers: Vec<RuleFastHeader>,
+    pub(crate) rule_pseudo_mask_hi: Vec<u16>,
     pub(crate) rule_bloom_hi: Vec<u64>,
     pub(crate) rule_normal_masks: Vec<[u64; 8]>,
     pub(crate) rule_imp_masks: Vec<[u64; 8]>,
     pub(crate) custom_decls: Vec<CustomDecl>,
-    pub(crate) media_queries: Vec<String>,
+    pub(crate) media_queries: Vec<MediaQueryEntry>,
     pub(crate) keyframes: Vec<String>,
     pub(crate) keyframe_rules: Vec<KeyframesRule>,
     pub(crate) font_faces: Vec<FontFaceRule>,
+    pub(crate) registered_properties: Vec<RegisteredProperty>,
+    pub(crate) imports: Vec<ImportRule>,
+    pub(crate) scope_rules: Vec<ScopeRule>,
+    pub(crate) scoped_rule_indices: Vec<u32>,
     pub(crate) container_rules: Vec<ContainerRule>,
-    pub(crate) container_index: ContainerIntervalIndex,
     pub(crate) layers: Vec<String>,
+    pub(crate) sheet_id: u64,
+    pub(crate) container_gen: u64,
     pub(crate) by_id: CsrIndex,
     pub(crate) by_class: CsrIndex,
     pub(crate) by_tag: CsrIndex,
     pub(crate) universal: Vec<u32>,
-    pub(crate) before_by_id: CsrIndex,
-    pub(crate) before_by_class: CsrIndex,
-    pub(crate) before_by_tag: CsrIndex,
-    pub(crate) before_universal: Vec<u32>,
-    pub(crate) after_by_id: CsrIndex,
-    pub(crate) after_by_class: CsrIndex,
-    pub(crate) after_by_tag: CsrIndex,
-    pub(crate) after_universal: Vec<u32>,
+    pub(crate) pseudo_buckets: [PseudoRuleIndex; PSEUDO_ELEMENT_SLOTS],
     pub(crate) struct_by_id: CsrIndex,
     pub(crate) struct_by_class: CsrIndex,
     pub(crate) struct_by_tag: CsrIndex,
@@ -63,7 +64,7 @@ pub struct Stylesheet {
     pub(crate) invalidation: InvalidationMap,
     pub(crate) skipped_declarations: usize,
     pub(crate) diagnostics: Vec<CssError>,
-    next_source_order: u32,
+    pub(super) next_source_order: u32,
 }
 
 impl Default for Stylesheet {
@@ -71,6 +72,8 @@ impl Default for Stylesheet {
         Self::new()
     }
 }
+
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Stylesheet {
     pub fn new() -> Self {
@@ -80,6 +83,7 @@ impl Stylesheet {
             pool: DeclarationPool::new(),
             rules: Vec::new(),
             rule_headers: Vec::new(),
+            rule_pseudo_mask_hi: Vec::new(),
             rule_bloom_hi: Vec::new(),
             rule_normal_masks: Vec::new(),
             rule_imp_masks: Vec::new(),
@@ -88,21 +92,19 @@ impl Stylesheet {
             keyframes: Vec::new(),
             keyframe_rules: Vec::new(),
             font_faces: Vec::new(),
+            registered_properties: Vec::new(),
+            imports: Vec::new(),
+            scope_rules: Vec::new(),
+            scoped_rule_indices: Vec::new(),
             container_rules: Vec::new(),
-            container_index: ContainerIntervalIndex::default(),
             layers: Vec::new(),
+            sheet_id: NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed),
+            container_gen: 0,
             by_id: CsrIndex::default(),
             by_class: CsrIndex::default(),
             by_tag: CsrIndex::default(),
             universal: Vec::new(),
-            before_by_id: CsrIndex::default(),
-            before_by_class: CsrIndex::default(),
-            before_by_tag: CsrIndex::default(),
-            before_universal: Vec::new(),
-            after_by_id: CsrIndex::default(),
-            after_by_class: CsrIndex::default(),
-            after_by_tag: CsrIndex::default(),
-            after_universal: Vec::new(),
+            pseudo_buckets: Default::default(),
             struct_by_id: CsrIndex::default(),
             struct_by_class: CsrIndex::default(),
             struct_by_tag: CsrIndex::default(),
@@ -123,9 +125,17 @@ impl Stylesheet {
 
     pub fn parse_sources(sources: &[&str]) -> Self {
         let mut sheet = Self::new();
+        let mut tok_buf = Vec::with_capacity(32);
+        let mut staging = StagingBuckets::default();
         for src in sources {
-            sheet.append_source(src);
+            sheet.append_source_into_staging(
+                src,
+                CascadeOrigin::Author,
+                &mut tok_buf,
+                &mut staging,
+            );
         }
+        sheet.finalize_staging(&mut staging);
         sheet
     }
 
@@ -135,10 +145,21 @@ impl Stylesheet {
 
     /// Appends CSS source statements tagged with an explicit [`CascadeOrigin`] and finalizes CSR indices.
     pub fn append_source_with_origin(&mut self, src: &str, origin: CascadeOrigin) {
-        let cleaned = strip_comments(src);
-        let bytes = cleaned.as_bytes();
         let mut tok_buf = Vec::with_capacity(32);
         let mut staging = StagingBuckets::default();
+        self.append_source_into_staging(src, origin, &mut tok_buf, &mut staging);
+        self.finalize_staging(&mut staging);
+    }
+
+    pub(super) fn append_source_into_staging(
+        &mut self,
+        src: &str,
+        origin: CascadeOrigin,
+        tok_buf: &mut Vec<Token>,
+        staging: &mut StagingBuckets,
+    ) {
+        let cleaned = strip_comments(src);
+        let bytes = cleaned.as_bytes();
         self.parse_block(
             &cleaned,
             bytes,
@@ -148,12 +169,12 @@ impl Stylesheet {
             UNLAYERED_LAYER,
             None,
             None,
+            None,
             "",
             0,
-            &mut tok_buf,
-            &mut staging,
+            tok_buf,
+            staging,
         );
-        self.finalize_staging(&mut staging);
     }
 
     /// Parses optional User-Agent, User, and Author stylesheets into one unified [`Stylesheet`].
@@ -163,15 +184,28 @@ impl Stylesheet {
         author_css: Option<&str>,
     ) -> Self {
         let mut sheet = Self::new();
+        let mut tok_buf = Vec::with_capacity(32);
+        let mut staging = StagingBuckets::default();
         if let Some(ua) = ua_css {
-            sheet.append_source_with_origin(ua, CascadeOrigin::UserAgent);
+            sheet.append_source_into_staging(
+                ua,
+                CascadeOrigin::UserAgent,
+                &mut tok_buf,
+                &mut staging,
+            );
         }
         if let Some(user) = user_css {
-            sheet.append_source_with_origin(user, CascadeOrigin::User);
+            sheet.append_source_into_staging(user, CascadeOrigin::User, &mut tok_buf, &mut staging);
         }
         if let Some(author) = author_css {
-            sheet.append_source_with_origin(author, CascadeOrigin::Author);
+            sheet.append_source_into_staging(
+                author,
+                CascadeOrigin::Author,
+                &mut tok_buf,
+                &mut staging,
+            );
         }
+        sheet.finalize_staging(&mut staging);
         sheet
     }
 
@@ -190,12 +224,9 @@ impl Stylesheet {
         self.rules.get(rule_idx).and_then(|r| r.container_idx)
     }
 
-    /// Returns `true` when rule `rule_idx` contains any `var(...)` declaration reference.
     #[inline]
-    pub fn rule_uses_var(&self, rule_idx: usize) -> bool {
-        self.rules
-            .get(rule_idx)
-            .is_some_and(|r| (r.flags & crate::parser::RULE_FLAG_USES_VAR) != 0)
+    pub fn rule_flags(&self, rule_idx: usize) -> u16 {
+        self.rules.get(rule_idx).map_or(0, |r| r.flags)
     }
 
     pub fn rule_decl_property_ids(&self, rule_idx: usize) -> impl Iterator<Item = PropertyId> + '_ {
@@ -226,6 +257,26 @@ impl Stylesheet {
     #[inline]
     pub fn font_faces(&self) -> &[FontFaceRule] {
         &self.font_faces
+    }
+
+    #[inline]
+    pub fn registered_properties(&self) -> &[RegisteredProperty] {
+        &self.registered_properties
+    }
+
+    #[inline]
+    pub fn imports(&self) -> &[ImportRule] {
+        &self.imports
+    }
+
+    #[inline]
+    pub fn scope_rules(&self) -> &[ScopeRule] {
+        &self.scope_rules
+    }
+
+    #[inline]
+    pub(crate) fn has_scoped_rules(&self) -> bool {
+        !self.scoped_rule_indices.is_empty()
     }
 
     #[inline]
@@ -262,26 +313,40 @@ impl Stylesheet {
     }
 
     pub fn is_media_active(&self, media_idx: Option<u16>, env: &MediaEnv) -> bool {
-        let Some(idx) = media_idx else {
-            return true;
-        };
-        let Some(query) = self.media_queries.get(idx as usize) else {
-            return true;
-        };
-        eval_media_query(query, env)
+        let mut cur = media_idx;
+        let mut steps = 0usize;
+        while let Some(idx) = cur
+            && steps <= self.media_queries.len()
+        {
+            let Some(entry) = self.media_queries.get(idx as usize) else {
+                return true;
+            };
+            if !eval_media_query(&entry.query, env) {
+                return false;
+            }
+            cur = entry.parent;
+            steps += 1;
+        }
+        true
     }
 
     pub fn active_media_mask(&self, env: &MediaEnv) -> MediaActiveMask {
-        MediaActiveMask::evaluate(&self.media_queries, env)
+        MediaActiveMask::evaluate_entries(&self.media_queries, env)
     }
 
     #[inline]
-    pub(crate) fn custom_decls_slice(&self, rule: &CssRule) -> &[CustomDecl] {
+    pub fn custom_decls_slice(&self, rule: &CssRule) -> &[CustomDecl] {
         let s = rule.custom_start as usize;
         let e = s
             .saturating_add(rule.custom_len as usize)
             .min(self.custom_decls.len());
         self.custom_decls.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    pub(crate) fn has_pseudo_rules(&self, pe: PseudoElement) -> bool {
+        pe.slot_index()
+            .is_some_and(|slot| !self.pseudo_buckets[slot].is_empty())
     }
 
     pub(crate) fn collect_rule_candidates_into(
@@ -292,31 +357,19 @@ impl Stylesheet {
         tag_atom: u32,
         out: &mut Vec<u32>,
     ) {
-        let (by_id, by_class, by_tag, univ) = match pe {
-            PseudoElement::None => (&self.by_id, &self.by_class, &self.by_tag, &self.universal),
-            PseudoElement::Before => (
-                &self.before_by_id,
-                &self.before_by_class,
-                &self.before_by_tag,
-                &self.before_universal,
-            ),
-            PseudoElement::After => (
-                &self.after_by_id,
-                &self.after_by_class,
-                &self.after_by_tag,
-                &self.after_universal,
-            ),
+        let (by_id, by_class, by_tag, univ) = match pe.slot_index() {
+            Some(slot) => {
+                let b = &self.pseudo_buckets[slot];
+                (&b.by_id, &b.by_class, &b.by_tag, &b.universal)
+            }
+            None => (&self.by_id, &self.by_class, &self.by_tag, &self.universal),
         };
-        if id_atom != 0 {
-            out.extend_from_slice(by_id.get(id_atom));
-        }
-        for &cls in classes {
-            out.extend_from_slice(by_class.get(cls));
-        }
-        if tag_atom != 0 {
-            out.extend_from_slice(by_tag.get(tag_atom));
-        }
-        out.extend_from_slice(univ);
+        let key = CsrQueryKey {
+            id_atom,
+            classes,
+            tag_atom,
+        };
+        collect_from_csr_group(by_id, by_class, by_tag, univ, key, out);
     }
 
     pub(crate) fn collect_structural_candidates_into(
@@ -326,19 +379,22 @@ impl Stylesheet {
         tag_atom: u32,
         out: &mut Vec<u32>,
     ) {
-        if id_atom != 0 {
-            out.extend_from_slice(self.struct_by_id.get(id_atom));
-        }
-        for &cls in classes {
-            out.extend_from_slice(self.struct_by_class.get(cls));
-        }
-        if tag_atom != 0 {
-            out.extend_from_slice(self.struct_by_tag.get(tag_atom));
-        }
-        out.extend_from_slice(&self.struct_universal);
+        let key = CsrQueryKey {
+            id_atom,
+            classes,
+            tag_atom,
+        };
+        collect_from_csr_group(
+            &self.struct_by_id,
+            &self.struct_by_class,
+            &self.struct_by_tag,
+            &self.struct_universal,
+            key,
+            out,
+        );
     }
 
-    fn finalize_staging(&mut self, staging: &mut StagingBuckets) {
+    pub(super) fn finalize_staging(&mut self, staging: &mut StagingBuckets) {
         if self.invalidation.descendant_lang {
             let _ = self.atoms.intern_lower("lang");
         }
@@ -354,22 +410,7 @@ impl Stylesheet {
             &mut self.by_tag,
             &mut self.universal,
         );
-        finalize_group(
-            &mut staging.before,
-            atom_count,
-            &mut self.before_by_id,
-            &mut self.before_by_class,
-            &mut self.before_by_tag,
-            &mut self.before_universal,
-        );
-        finalize_group(
-            &mut staging.after,
-            atom_count,
-            &mut self.after_by_id,
-            &mut self.after_by_class,
-            &mut self.after_by_tag,
-            &mut self.after_universal,
-        );
+        finalize_pseudo_buckets(&mut staging.pseudos, atom_count, &mut self.pseudo_buckets);
         finalize_group(
             &mut staging.structural,
             atom_count,
@@ -378,7 +419,7 @@ impl Stylesheet {
             &mut self.struct_by_tag,
             &mut self.struct_universal,
         );
-        self.container_index = ContainerIntervalIndex::build(&self.container_rules);
+        self.container_gen = self.container_gen.wrapping_add(1);
     }
 
     pub(super) fn intern_layer(&mut self, name: &str) -> u16 {
@@ -394,13 +435,20 @@ impl Stylesheet {
         idx
     }
 
-    pub(super) fn intern_media(&mut self, query: &str) -> u16 {
+    pub(super) fn intern_media_with_parent(&mut self, query: &str, parent: Option<u16>) -> u16 {
         let trimmed = query.trim();
-        if let Some(pos) = self.media_queries.iter().position(|m| m == trimmed) {
+        if let Some(pos) = self
+            .media_queries
+            .iter()
+            .position(|m| m.parent == parent && m.query == trimmed)
+        {
             return pos as u16;
         }
-        let idx = self.media_queries.len() as u16;
-        self.media_queries.push(trimmed.to_owned());
+        let idx = self.media_queries.len().min(u16::MAX as usize) as u16;
+        self.media_queries.push(MediaQueryEntry {
+            query: trimmed.to_owned(),
+            parent,
+        });
         idx
     }
 
@@ -415,6 +463,7 @@ impl Stylesheet {
         layer_order: u16,
         media_idx: Option<u16>,
         container_idx: Option<u16>,
+        scope_idx: Option<u16>,
         parent_selector: &str,
         depth: usize,
         tok_buf: &mut Vec<Token>,
@@ -446,6 +495,8 @@ impl Stylesheet {
                     layer_order,
                     media_idx,
                     container_idx,
+                    scope_idx,
+                    parent_selector,
                     depth,
                     tok_buf,
                     staging,
@@ -470,6 +521,7 @@ impl Stylesheet {
                         layer_order,
                         media_idx,
                         container_idx,
+                        scope_idx,
                         parent_selector,
                         depth,
                         tok_buf,
@@ -477,13 +529,31 @@ impl Stylesheet {
                     );
                     pos = (body_end + 1).min(end);
                 }
-                _ => pos = (next_pos + 1).min(end),
+                _ => {
+                    if scope_idx.is_some() {
+                        pos = self.parse_scope_bare_decls(
+                            src,
+                            bytes,
+                            pos,
+                            end,
+                            origin,
+                            layer_order,
+                            media_idx,
+                            container_idx,
+                            scope_idx,
+                            tok_buf,
+                            staging,
+                        );
+                    } else {
+                        pos = (next_pos + 1).min(end);
+                    }
+                }
             }
         }
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn parse_qualified_rule(
+    pub(super) fn parse_qualified_rule(
         &mut self,
         src: &str,
         bytes: &[u8],
@@ -494,6 +564,7 @@ impl Stylesheet {
         layer_order: u16,
         media_idx: Option<u16>,
         container_idx: Option<u16>,
+        scope_idx: Option<u16>,
         parent_selector: &str,
         depth: usize,
         tok_buf: &mut Vec<Token>,
@@ -508,17 +579,15 @@ impl Stylesheet {
         }
         let effective_sel = if parent_selector.is_empty() {
             prelude.to_owned()
-        } else if prelude.contains('&') {
-            prelude.replace('&', parent_selector)
         } else {
-            format!("{parent_selector} {prelude}")
+            resolve_nested_selector(parent_selector, prelude)
         };
 
         let selectors =
             parse_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool);
-        let word_start = self.pool.words.len();
-        let custom_start = self.custom_decls.len();
-        let mut nested_rules: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let has_valid_selector = selectors.iter().any(|s| s.valid);
+        let mut word_start = self.pool.words.len();
+        let mut custom_start = self.custom_decls.len();
 
         let mut p = body_start;
         while p < body_end {
@@ -530,12 +599,76 @@ impl Stylesheet {
                 p += 1;
                 continue;
             }
+            if bytes[p] == b'@' {
+                self.flush_qualified_decls(
+                    &selectors,
+                    has_valid_selector,
+                    word_start,
+                    custom_start,
+                    origin,
+                    layer_order,
+                    media_idx,
+                    container_idx,
+                    scope_idx,
+                    staging,
+                );
+                p = self.parse_at_rule(
+                    src,
+                    bytes,
+                    p,
+                    body_end,
+                    origin,
+                    layer_order,
+                    media_idx,
+                    container_idx,
+                    scope_idx,
+                    &effective_sel,
+                    depth + 1,
+                    tok_buf,
+                    staging,
+                );
+                word_start = self.pool.words.len();
+                custom_start = self.custom_decls.len();
+                continue;
+            }
             if let Some((is_nested, end_idx)) = scan_decl_or_nested(src, bytes, p, body_end) {
                 if is_nested {
+                    self.flush_qualified_decls(
+                        &selectors,
+                        has_valid_selector,
+                        word_start,
+                        custom_start,
+                        origin,
+                        layer_order,
+                        media_idx,
+                        container_idx,
+                        scope_idx,
+                        staging,
+                    );
                     let n_start = end_idx + 1;
                     let n_end = find_matching_brace(src, bytes, n_start, body_end)
                         .unwrap_or(body_end);
-                    nested_rules.push((p, end_idx, n_start, n_end));
+                    let nested_prelude = src.get(p..end_idx).unwrap_or("").trim();
+                    if has_valid_selector {
+                        self.parse_qualified_rule(
+                            src,
+                            bytes,
+                            nested_prelude,
+                            n_start,
+                            n_end,
+                            origin,
+                            layer_order,
+                            media_idx,
+                            container_idx,
+                            scope_idx,
+                            &effective_sel,
+                            depth + 1,
+                            tok_buf,
+                            staging,
+                        );
+                    }
+                    word_start = self.pool.words.len();
+                    custom_start = self.custom_decls.len();
                     p = (n_end + 1).min(body_end);
                     continue;
                 }
@@ -549,105 +682,18 @@ impl Stylesheet {
             }
         }
 
-        let mut flags = 0u16;
-        let has_valid_selector = selectors.iter().any(|s| s.valid);
-        let (word_len, custom_len, normal_mask, imp_mask) = if has_valid_selector {
-            let fin = finalize_rule_decls_winner_first(
-                &mut self.pool,
-                word_start,
-                &mut self.custom_decls,
-                custom_start,
-                &mut flags,
-                &mut staging.decl_spans,
-                &mut staging.decl_words,
-            );
-            (fin.word_len, fin.custom_len, fin.normal_mask, fin.imp_mask)
-        } else {
-            self.pool.words.truncate(word_start);
-            self.custom_decls.truncate(custom_start);
-            (0, 0, [0u64; 8], [0u64; 8])
-        };
-        if custom_len > 0 {
-            flags |= RULE_FLAG_HAS_CUSTOM_PROPS;
-        }
-
-        if (word_len > 0 || custom_len > 0) && has_valid_selector {
-            let word_start_u32 = u32::try_from(word_start).unwrap_or(u32::MAX);
-            let custom_start_u32 = u32::try_from(custom_start).unwrap_or(u32::MAX);
-            for sel in selectors {
-                if !sel.valid {
-                    continue;
-                }
-                let source_order = self.next_source_order;
-                self.next_source_order = self.next_source_order.saturating_add(1);
-                let rule_idx = self.rules.len() as u32;
-                let spec = sel.specificity;
-                let pe = sel.pseudo_element;
-                let bloom_lo = sel.required_bloom as u64;
-                let bloom_hi = (sel.required_bloom >> 64) as u64;
-                let pseudo_mask = subject_pseudo_mask(&sel, &self.selector_pool);
-                collect_attr_atoms(&sel, &self.selector_pool, &mut self.attr_selector_atoms);
-                self.rule_headers.push(RuleFastHeader {
-                    bloom_lo,
-                    pseudo_mask,
-                    flags,
-                    media_idx: media_idx.unwrap_or(HEADER_NONE_IDX),
-                    container_idx: container_idx.unwrap_or(HEADER_NONE_IDX),
-                });
-                self.rule_bloom_hi.push(bloom_hi);
-                self.rule_normal_masks.push(normal_mask);
-                self.rule_imp_masks.push(imp_mask);
-                let rule = CssRule {
-                    selector: sel,
-                    decls: DeclBlock {
-                        word_start: word_start_u32,
-                        word_len,
-                    },
-                    custom_start: custom_start_u32,
-                    custom_len,
-                    origin,
-                    layer_order,
-                    media_idx,
-                    container_idx,
-                    flags,
-                    cascade_normal_key: pack_cascade_key_with_origin(
-                        false,
-                        origin,
-                        layer_order,
-                        spec,
-                        source_order,
-                    ),
-                    cascade_imp_key: pack_cascade_key_with_origin(
-                        true,
-                        origin,
-                        layer_order,
-                        spec,
-                        source_order,
-                    ),
-                };
-                self.index_rule(rule_idx, pe, &rule.selector, staging);
-                self.rules.push(rule);
-            }
-        }
-
-        for (p_start, p_end, n_start, n_end) in nested_rules {
-            let nested_prelude = src.get(p_start..p_end).unwrap_or("").trim();
-            self.parse_qualified_rule(
-                src,
-                bytes,
-                nested_prelude,
-                n_start,
-                n_end,
-                origin,
-                layer_order,
-                media_idx,
-                container_idx,
-                &effective_sel,
-                depth + 1,
-                tok_buf,
-                staging,
-            );
-        }
+        self.flush_qualified_decls(
+            &selectors,
+            has_valid_selector,
+            word_start,
+            custom_start,
+            origin,
+            layer_order,
+            media_idx,
+            container_idx,
+            scope_idx,
+            staging,
+        );
     }
 
     pub(super) fn parse_single_declaration(&mut self, raw: &str, tok_buf: &mut Vec<Token>) {
@@ -664,7 +710,13 @@ impl Stylesheet {
         };
         if name.starts_with("--") {
             let name_atom = self.atoms.intern(name);
-            let (val_off, val_len) = self.pool.push_text(val);
+            let (val_off, val_len, truncated) = self.pool.push_text_checked(val);
+            if truncated {
+                self.diagnostics.push(CssError::Syntax {
+                    offset: 0,
+                    reason: "custom property value exceeded u16 capacity",
+                });
+            }
             self.custom_decls.push(CustomDecl {
                 name_atom,
                 val_off,
@@ -677,20 +729,5 @@ impl Stylesheet {
             self.diagnostics.push(err);
             self.skipped_declarations += 1;
         }
-    }
-
-    fn index_rule(
-        &mut self,
-        rule_idx: u32,
-        pe: PseudoElement,
-        sel: &Selector,
-        staging: &mut StagingBuckets,
-    ) {
-        self.invalidation.record_selector(sel, &self.selector_pool);
-        if sel.uses_structural {
-            index_rule_into_group(rule_idx, sel, &self.selector_pool, &mut staging.structural);
-        }
-        let group = group_for_pseudo(pe, staging);
-        index_rule_into_group(rule_idx, sel, &self.selector_pool, group);
     }
 }

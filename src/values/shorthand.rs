@@ -1,18 +1,20 @@
 use super::grammar_parse::{
-    for_each_top_level_ws, has_balanced_tokens, is_border_style_kw, split_number_unit,
+    contains_math_fn, has_balanced_tokens, is_border_style_kw, split_number_unit,
 };
 use super::shorthand_visual::{expand_animation, expand_background, expand_font, expand_transition};
 use super::{compile_longhand, contains_var_call, parse_css_wide_code};
 use crate::bytecode::{DeclarationPool, ValueTag};
+use crate::calc::{CalcContext, convert_length_unit, eval_length_math};
 use crate::color::parse_css_color;
 use crate::error::CssError;
 use crate::registry::{
-    LONGHAND_COUNT, PropertyId, SH_ALL, SH_ANIMATION, SH_BACKGROUND, SH_BORDER_3, SH_BORDER_FULL,
-    SH_FLEX, SH_FLEX_FLOW, SH_FONT, SH_FOUR_SIDES, SH_GRID, SH_GRID_AREA, SH_GRID_LINE_PAIR,
-    SH_GRID_TEMPLATE, SH_RADIUS, SH_SEQUENCE, SH_TRANSITION, SH_TWO_AXIS, SHORTHANDS,
-    ShorthandId, descriptor, find_keyword, initial_value_str, property_name, shorthand_name,
-    shorthand_targets,
+    LONGHAND_COUNT, PROP_DIRECTION, PROP_UNICODE_BIDI, PropertyId, SH_ALL, SH_ANIMATION,
+    SH_BACKGROUND, SH_BORDER_3, SH_BORDER_FULL, SH_FLEX, SH_FLEX_FLOW, SH_FONT, SH_FOUR_SIDES,
+    SH_GRID, SH_GRID_AREA, SH_GRID_LINE_PAIR, SH_GRID_TEMPLATE, SH_RADIUS, SH_SEQUENCE,
+    SH_TEXT_DECORATION, SH_TRANSITION, SH_TWO_AXIS, SH_WHITE_SPACE, SHORTHANDS, ShorthandId,
+    descriptor, find_keyword, initial_value_str, property_name, shorthand_name, shorthand_targets,
 };
+use crate::tokenizer::{ascii_lower_buf, split_once_top_level, split_top_level_ws};
 
 pub(super) fn invalid_shorthand(sid: ShorthandId, val: &str) -> CssError {
     CssError::InvalidValue {
@@ -36,9 +38,38 @@ pub(crate) fn compile_shorthand(
         return Err(invalid_shorthand(sid, v));
     }
 
+    if sh.kind == SH_ALL {
+        if let Some(wide) = parse_css_wide_code(v) {
+            for pid_raw in 0..LONGHAND_COUNT as u16 {
+                if pid_raw != PROP_DIRECTION.0 && pid_raw != PROP_UNICODE_BIDI.0 {
+                    pool.push_simple(PropertyId(pid_raw), important, ValueTag::CssWide, wide);
+                }
+            }
+            return Ok(());
+        }
+        if contains_var_call(v) {
+            let pending_idx = pool.push_pending_shorthand_entry(sid.0, v);
+            for pid_raw in 0..LONGHAND_COUNT as u16 {
+                if pid_raw != PROP_DIRECTION.0 && pid_raw != PROP_UNICODE_BIDI.0 {
+                    pool.push_pending_shorthand(PropertyId(pid_raw), important, pending_idx);
+                }
+            }
+            return Ok(());
+        }
+        return Err(invalid_shorthand(sid, v));
+    }
+
     if let Some(wide) = parse_css_wide_code(v) {
         for &tid in targets {
             pool.push_simple(PropertyId(tid), important, ValueTag::CssWide, wide);
+        }
+        return Ok(());
+    }
+
+    if contains_var_call(v) {
+        let pending_idx = pool.push_pending_shorthand_entry(sid.0, v);
+        for &tid in targets {
+            pool.push_pending_shorthand(PropertyId(tid), important, pending_idx);
         }
         return Ok(());
     }
@@ -58,31 +89,10 @@ pub(crate) fn compile_shorthand(
         SH_GRID_AREA => expand_grid_area(sid, targets, v, important, pool),
         SH_GRID_TEMPLATE | SH_GRID => expand_grid_template(sid, targets, v, important, pool),
         SH_SEQUENCE => expand_sequence(sid, targets, v, important, pool),
-        SH_ALL => {
-            let Some(wide) = parse_css_wide_code(v) else {
-                return Err(invalid_shorthand(sid, v));
-            };
-            for pid_raw in 0..LONGHAND_COUNT as u16 {
-                pool.push_simple(PropertyId(pid_raw), important, ValueTag::CssWide, wide);
-            }
-            Ok(())
-        }
+        SH_WHITE_SPACE => expand_white_space(sid, targets, v, important, pool),
+        SH_TEXT_DECORATION => expand_text_decoration(sid, targets, v, important, pool),
         _ => Err(invalid_shorthand(sid, v)),
     }
-}
-
-fn collect_ws_tokens<const N: usize>(s: &str) -> ([&str; N], usize, bool) {
-    let mut out = [""; N];
-    let mut len = 0usize;
-    let ok = for_each_top_level_ws(s, |tok| {
-        if len >= N {
-            return false;
-        }
-        out[len] = tok;
-        len += 1;
-        true
-    });
-    (out, len, !ok)
 }
 
 fn expand_four_sides(
@@ -92,11 +102,11 @@ fn expand_four_sides(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let (parts, len, overflow) = collect_ws_tokens::<4>(v);
-    if overflow || len == 0 {
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 4 {
         return Err(invalid_shorthand(sid, v));
     }
-    let assigned = expand_four_list(&parts[..len]);
+    let assigned = expand_four_list(&parts);
     for (idx, &tid) in targets.iter().take(4).enumerate() {
         compile_longhand(PropertyId(tid), assigned[idx], important, pool)?;
     }
@@ -110,40 +120,34 @@ fn expand_border_radius(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let mut slash_iter = v.split('/');
-    let horiz_str = slash_iter.next().map_or("", str::trim);
-    let vert_opt = slash_iter.next().map(str::trim);
-    if slash_iter.next().is_some() || horiz_str.is_empty() {
+    let (horiz_str, vert_opt) = match split_once_top_level(v, '/') {
+        Some((h, vert)) => {
+            if split_once_top_level(vert, '/').is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            (h.trim(), Some(vert.trim()))
+        }
+        None => (v.trim(), None),
+    };
+    if horiz_str.is_empty() {
         return Err(invalid_shorthand(sid, v));
     }
-    let (h_parts, h_len, h_overflow) = collect_ws_tokens::<4>(horiz_str);
-    if h_overflow || h_len == 0 {
+    let h_parts = split_top_level_ws(horiz_str);
+    if h_parts.is_empty() || h_parts.len() > 4 {
         return Err(invalid_shorthand(sid, v));
     }
-    let h_corners = expand_four_list(&h_parts[..h_len]);
+    let h_corners = expand_four_list(&h_parts);
     if let Some(vert_str) = vert_opt {
-        let (v_parts, v_len, v_overflow) = collect_ws_tokens::<4>(vert_str);
-        if v_overflow || v_len == 0 {
+        let v_parts = split_top_level_ws(vert_str);
+        if v_parts.is_empty() || v_parts.len() > 4 {
             return Err(invalid_shorthand(sid, v));
         }
-        let v_corners = expand_four_list(&v_parts[..v_len]);
+        let v_corners = expand_four_list(&v_parts);
         for (idx, &tid) in targets.iter().take(4).enumerate() {
-            let h = h_corners[idx];
-            let vc = v_corners[idx];
-            if h == vc {
-                compile_longhand(PropertyId(tid), h, important, pool)?;
-            } else if h.len() + 1 + vc.len() <= 128 {
-                let mut buf = [0u8; 128];
-                let hl = h.len();
-                let vl = vc.len();
-                buf[..hl].copy_from_slice(h.as_bytes());
-                buf[hl] = b' ';
-                buf[hl + 1..hl + 1 + vl].copy_from_slice(vc.as_bytes());
-                let pair = core::str::from_utf8(&buf[..hl + 1 + vl])
-                    .map_err(|_| invalid_shorthand(sid, v))?;
-                compile_longhand(PropertyId(tid), pair, important, pool)?;
+            if h_corners[idx] == v_corners[idx] {
+                compile_longhand(PropertyId(tid), h_corners[idx], important, pool)?;
             } else {
-                let pair = format!("{h} {vc}");
+                let pair = format!("{} {}", h_corners[idx], v_corners[idx]);
                 compile_longhand(PropertyId(tid), &pair, important, pool)?;
             }
         }
@@ -171,12 +175,12 @@ fn expand_two_axis(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let (parts, len, overflow) = collect_ws_tokens::<2>(v);
-    if overflow || len == 0 {
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 2 {
         return Err(invalid_shorthand(sid, v));
     }
     let a = parts[0];
-    let b = if len > 1 { parts[1] } else { a };
+    let b = parts.get(1).copied().unwrap_or(a);
     for (idx, &tid) in targets.iter().enumerate() {
         let chosen = if idx % 2 == 0 { a } else { b };
         compile_longhand(PropertyId(tid), chosen, important, pool)?;
@@ -191,14 +195,14 @@ fn expand_border(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let (parts, len, overflow) = collect_ws_tokens::<3>(v);
-    if overflow || len == 0 {
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 3 {
         return Err(invalid_shorthand(sid, v));
     }
     let mut w_tok: Option<&str> = None;
     let mut s_tok: Option<&str> = None;
     let mut c_tok: Option<&str> = None;
-    for &tok in &parts[..len] {
+    for tok in parts {
         if s_tok.is_none() && is_border_style_kw(tok) {
             s_tok = Some(tok);
         } else if w_tok.is_none()
@@ -206,10 +210,10 @@ fn expand_border(
                 || tok.eq_ignore_ascii_case("medium")
                 || tok.eq_ignore_ascii_case("thick")
                 || split_number_unit(tok).is_some_and(|(n, _)| n >= 0.0)
-                || contains_var_call(tok))
+                || (contains_math_fn(tok) && eval_length_math(tok, &CalcContext::default()).is_some()))
         {
             w_tok = Some(tok);
-        } else if c_tok.is_none() && (parse_css_color(tok).is_some() || contains_var_call(tok)) {
+        } else if c_tok.is_none() && parse_css_color(tok).is_some() {
             c_tok = Some(tok);
         } else {
             return Err(invalid_shorthand(sid, v));
@@ -239,11 +243,11 @@ fn expand_flex(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let (parts, len, overflow) = collect_ws_tokens::<3>(v);
-    if overflow || len == 0 || targets.len() < 3 {
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 3 || targets.len() < 3 {
         return Err(invalid_shorthand(sid, v));
     }
-    let (grow, shrink, basis) = match len {
+    let (grow, shrink, basis) = match parts.len() {
         1 => {
             let p0 = parts[0];
             if p0.eq_ignore_ascii_case("none") {
@@ -281,27 +285,30 @@ fn expand_flex_flow(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let (parts, len, overflow) = collect_ws_tokens::<2>(v);
-    if overflow || len == 0 || targets.len() < 2 {
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() || parts.len() > 2 || targets.len() < 2 {
         return Err(invalid_shorthand(sid, v));
     }
     let mut dir = "row";
     let mut wrap = "nowrap";
     let mut seen_dir = false;
     let mut seen_wrap = false;
-    for &tok in &parts[..len] {
+    for tok in parts {
+        let mut tbuf = [0u8; 16];
+        let low = ascii_lower_buf(tok, &mut tbuf).unwrap_or("");
         if !seen_wrap
-            && (tok.eq_ignore_ascii_case("nowrap")
-                || tok.eq_ignore_ascii_case("wrap")
-                || tok.eq_ignore_ascii_case("wrap-reverse"))
+            && matches!(
+                low,
+                "nowrap" | "wrap" | "wrap-reverse"
+            )
         {
             wrap = tok;
             seen_wrap = true;
         } else if !seen_dir
-            && (tok.eq_ignore_ascii_case("row")
-                || tok.eq_ignore_ascii_case("row-reverse")
-                || tok.eq_ignore_ascii_case("column")
-                || tok.eq_ignore_ascii_case("column-reverse"))
+            && matches!(
+                low,
+                "row" | "row-reverse" | "column" | "column-reverse"
+            )
         {
             dir = tok;
             seen_dir = true;
@@ -343,21 +350,12 @@ fn expand_grid_area(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let mut parts = [""; 4];
-    let mut len = 0usize;
-    for seg in v.split('/') {
-        let t = seg.trim();
-        if t.is_empty() || len >= 4 {
-            return Err(invalid_shorthand(sid, v));
-        }
-        parts[len] = t;
-        len += 1;
-    }
-    if len == 0 {
+    let parts: Vec<&str> = v.split('/').map(str::trim).collect();
+    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
         return Err(invalid_shorthand(sid, v));
     }
     for (idx, &tid) in targets.iter().enumerate() {
-        let val_i = if idx < len { parts[idx] } else { "auto" };
+        let val_i = parts.get(idx).copied().unwrap_or("auto");
         compile_longhand(PropertyId(tid), val_i, important, pool)?;
     }
     Ok(())
@@ -396,23 +394,19 @@ fn expand_sequence(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let mut count = 0usize;
-    let mut used = [0u64; 4];
-    let is_used = |u: &[u64; 4], i: usize| -> bool {
-        i < 256 && (u[i >> 6] & (1u64 << (i & 63))) != 0
-    };
-    let mut first_err: Option<CssError> = None;
-    let _ = for_each_top_level_ws(v, |part| {
-        count += 1;
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let mut used = vec![false; targets.len()];
+    for part in parts {
         let mut matched_idx = None;
         for (ti, &tid) in targets.iter().enumerate() {
-            if ti >= 256 || is_used(&used, ti) {
+            if used[ti] {
                 continue;
             }
             let pid = PropertyId(tid);
-            if let Some(desc) = descriptor(pid)
-                && (find_keyword(desc, part).is_some() || contains_var_call(part))
-            {
+            if let Some(desc) = descriptor(pid) && find_keyword(desc, part).is_some() {
                 let cp = pool.checkpoint();
                 if compile_longhand(pid, part, important, pool).is_ok() {
                     matched_idx = Some(ti);
@@ -423,7 +417,7 @@ fn expand_sequence(
         }
         if matched_idx.is_none() {
             for (ti, &tid) in targets.iter().enumerate() {
-                if ti >= 256 || is_used(&used, ti) {
+                if used[ti] {
                     continue;
                 }
                 let pid = PropertyId(tid);
@@ -436,25 +430,134 @@ fn expand_sequence(
             }
         }
         if let Some(ti) = matched_idx {
-            used[ti >> 6] |= 1u64 << (ti & 63);
-            true
+            used[ti] = true;
         } else {
-            first_err = Some(invalid_shorthand(sid, v));
-            false
+            return Err(invalid_shorthand(sid, v));
         }
-    });
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    if count == 0 {
-        return Err(invalid_shorthand(sid, v));
     }
     for (ti, &tid) in targets.iter().enumerate() {
-        if !is_used(&used, ti) {
+        if !used[ti] {
             let pid = PropertyId(tid);
             compile_longhand(pid, initial_value_str(pid), important, pool)?;
         }
     }
+    Ok(())
+}
+
+fn expand_white_space(
+    sid: ShorthandId,
+    targets: &[u16],
+    v: &str,
+    important: bool,
+    pool: &mut DeclarationPool,
+) -> Result<(), CssError> {
+    if targets.len() < 2 {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let parts = split_top_level_ws(v);
+    if parts.len() == 1 {
+        let mut wbuf = [0u8; 16];
+        let mapped = match ascii_lower_buf(parts[0], &mut wbuf).unwrap_or("") {
+            "normal" => Some(("collapse", "wrap")),
+            "pre" => Some(("preserve", "nowrap")),
+            "pre-wrap" => Some(("preserve", "wrap")),
+            "pre-line" => Some(("preserve-breaks", "wrap")),
+            "nowrap" => Some(("collapse", "nowrap")),
+            "break-spaces" => Some(("break-spaces", "wrap")),
+            _ => None,
+        };
+        if let Some((collapse, wrap)) = mapped {
+            compile_longhand(PropertyId(targets[0]), collapse, important, pool)?;
+            compile_longhand(PropertyId(targets[1]), wrap, important, pool)?;
+            return Ok(());
+        }
+    }
+    expand_sequence(sid, targets, v, important, pool)
+}
+
+fn expand_text_decoration(
+    sid: ShorthandId,
+    targets: &[u16],
+    v: &str,
+    important: bool,
+    pool: &mut DeclarationPool,
+) -> Result<(), CssError> {
+    if targets.len() < 4 {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let parts = split_top_level_ws(v);
+    if parts.is_empty() {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let mut lines: Vec<&str> = Vec::new();
+    let mut saw_none = false;
+    let mut style: Option<&str> = None;
+    let mut color: Option<&str> = None;
+    let mut thickness: Option<&str> = None;
+
+    for tok in parts {
+        let mut tbuf = [0u8; 16];
+        let low = ascii_lower_buf(tok, &mut tbuf).unwrap_or("");
+        if low == "none" {
+            if saw_none || !lines.is_empty() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            saw_none = true;
+        } else if matches!(
+            low,
+            "underline" | "overline" | "line-through" | "blink"
+        ) {
+            if saw_none || lines.iter().any(|l| l.eq_ignore_ascii_case(tok)) {
+                return Err(invalid_shorthand(sid, v));
+            }
+            lines.push(tok);
+        } else if matches!(
+            low,
+            "solid" | "double" | "dotted" | "dashed" | "wavy"
+        ) {
+            if style.is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            style = Some(tok);
+        } else if matches!(low, "auto" | "from-font")
+            || split_number_unit(tok).is_some_and(|(n, u)| {
+                u == "%" || convert_length_unit(n, u, &CalcContext::default()).is_some()
+            })
+            || (contains_math_fn(tok) && eval_length_math(tok, &CalcContext::default()).is_some())
+        {
+            if thickness.is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            thickness = Some(tok);
+        } else if parse_css_color(tok).is_some() {
+            if color.is_some() {
+                return Err(invalid_shorthand(sid, v));
+            }
+            color = Some(tok);
+        } else {
+            return Err(invalid_shorthand(sid, v));
+        }
+    }
+
+    let line_str = if lines.is_empty() {
+        "none".to_owned()
+    } else {
+        lines.join(" ")
+    };
+    compile_longhand(PropertyId(targets[0]), &line_str, important, pool)?;
+    compile_longhand(PropertyId(targets[1]), style.unwrap_or("solid"), important, pool)?;
+    compile_longhand(
+        PropertyId(targets[2]),
+        color.unwrap_or("currentcolor"),
+        important,
+        pool,
+    )?;
+    compile_longhand(
+        PropertyId(targets[3]),
+        thickness.unwrap_or("auto"),
+        important,
+        pool,
+    )?;
     Ok(())
 }
 

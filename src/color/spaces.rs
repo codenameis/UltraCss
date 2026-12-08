@@ -129,6 +129,10 @@ pub(super) fn lab_to_linear_srgb(l_star: f32, a_star: f32, b_star: f32) -> [f32;
     let x_d50 = xr * 0.964_295_7;
     let y_d50 = yr * 1.0;
     let z_d50 = zr * 0.825_104_6;
+    xyz_d50_to_linear_srgb(x_d50, y_d50, z_d50)
+}
+
+pub(super) fn xyz_d50_to_linear_srgb(x_d50: f32, y_d50: f32, z_d50: f32) -> [f32; 3] {
     let x65 = 0.955_473_4 * x_d50 - 0.023_098_54 * y_d50 + 0.063_259_31 * z_d50;
     let y65 = -0.028_369_71 * x_d50 + 1.009_995_5 * y_d50 + 0.021_041_4 * z_d50;
     let z65 = 0.012_314_01 * x_d50 - 0.020_507_696 * y_d50 + 1.330_365_9 * z_d50;
@@ -200,6 +204,141 @@ pub(super) fn srgb_to_hsl(r: f32, g: f32, b: f32) -> [f32; 3] {
     };
     h *= 60.0;
     [h, s, l]
+}
+
+pub(super) fn srgb_to_hwb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let [h, _, _] = srgb_to_hsl(r, g, b);
+    let w = r.min(g).min(b);
+    let bl = 1.0 - r.max(g).max(b);
+    [h, w, bl]
+}
+
+pub(super) fn linear_srgb_to_display_p3(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let lr = 0.822_461_96 * r + 0.177_538_04 * g;
+    let lg = 0.033_194_2 * r + 0.966_805_8 * g;
+    let lb = 0.017_082_63 * r + 0.072_397_44 * g + 0.910_519_9 * b;
+    [
+        linear_to_srgb_unclamped(lr),
+        linear_to_srgb_unclamped(lg),
+        linear_to_srgb_unclamped(lb),
+    ]
+}
+
+pub(super) fn linear_srgb_to_a98_rgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let ar = 0.715_168_65 * r + 0.284_831_35 * g;
+    let ag = g;
+    let ab = -0.044_865_4 * g + 1.044_865_4 * b;
+    let enc = |v: f32| v.abs().powf(256.0 / 563.0).copysign(v);
+    [enc(ar), enc(ag), enc(ab)]
+}
+
+pub(super) fn linear_srgb_to_prophoto_rgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let pr = 0.529_345_9 * r + 0.330_072_8 * g + 0.140_581_3 * b;
+    let pg = 0.098_374_4 * r + 0.873_461 * g + 0.028_164_6 * b;
+    let pb = 0.016_883_2 * r + 0.117_672_5 * g + 0.865_444_3 * b;
+    let enc = |v: f32| {
+        if v.abs() <= 1.0 / 512.0 {
+            v * 16.0
+        } else {
+            v.abs().powf(1.0 / 1.8).copysign(v)
+        }
+    };
+    [enc(pr), enc(pg), enc(pb)]
+}
+
+pub(super) fn linear_srgb_to_rec2020(r: f32, g: f32, b: f32) -> [f32; 3] {
+    const A: f32 = 1.099_296_8;
+    const B: f32 = 0.018_053_97;
+    let rr = 0.627_403_9 * r + 0.329_283 * g + 0.043_313_1 * b;
+    let rg = 0.069_097_3 * r + 0.919_540_4 * g + 0.011_362_3 * b;
+    let rb = 0.016_391_4 * r + 0.088_013_3 * g + 0.895_595_3 * b;
+    let enc = |v: f32| {
+        if v.abs() < B {
+            4.5 * v
+        } else {
+            (A * v.abs().powf(0.45) - (A - 1.0)).copysign(v)
+        }
+    };
+    [enc(rr), enc(rg), enc(rb)]
+}
+
+pub(super) fn linear_srgb_to_xyz_d50(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let [x65, y65, z65] = linear_srgb_to_xyz_d65(r, g, b);
+    [
+        1.047_929_8 * x65 + 0.022_946_793 * y65 - 0.050_192_23 * z65,
+        0.029_627_815 * x65 + 0.990_434_5 * y65 - 0.017_073_825 * z65,
+        -0.009_243_058 * x65 + 0.015_055_144 * y65 + 0.751_874_3 * z65,
+    ]
+}
+
+fn linear_to_srgb_unclamped(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        (1.055 * ax.powf(1.0 / 2.4) - 0.055).copysign(x)
+    }
+}
+
+pub(super) fn display_p3_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let dr = srgb_comp_to_linear(r);
+    let dg = srgb_comp_to_linear(g);
+    let db = srgb_comp_to_linear(b);
+    [
+        1.224_940_2 * dr - 0.224_940_2 * dg,
+        -0.042_056_98 * dr + 1.042_057 * dg,
+        -0.019_637_555 * dr - 0.078_636_04 * dg + 1.098_273_6 * db,
+    ]
+}
+
+pub(super) fn a98_rgb_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let dec = |v: f32| v.abs().powf(563.0 / 256.0).copysign(v);
+    let ar = dec(r);
+    let ag = dec(g);
+    let ab = dec(b);
+    [
+        1.398_271_7 * ar - 0.398_271_7 * ag,
+        ag,
+        0.042_938_97 * ag + 0.957_061_05 * ab,
+    ]
+}
+
+pub(super) fn prophoto_rgb_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    let dec = |v: f32| {
+        if v.abs() <= 16.0 / 512.0 {
+            v / 16.0
+        } else {
+            v.abs().powf(1.8).copysign(v)
+        }
+    };
+    let pr = dec(r);
+    let pg = dec(g);
+    let pb = dec(b);
+    [
+        2.034_193 * pr - 0.727_42 * pg - 0.306_766 * pb,
+        -0.228_827 * pr + 1.231_729 * pg - 0.002_922 * pb,
+        -0.008_565 * pr - 0.153_273 * pg + 1.161_839 * pb,
+    ]
+}
+
+pub(super) fn rec2020_to_linear_srgb(r: f32, g: f32, b: f32) -> [f32; 3] {
+    const A: f32 = 1.099_296_8;
+    const B: f32 = 0.018_053_97;
+    let dec = |v: f32| {
+        if v.abs() < 4.5 * B {
+            v / 4.5
+        } else {
+            ((v.abs() + (A - 1.0)) / A).powf(1.0 / 0.45).copysign(v)
+        }
+    };
+    let rr = dec(r);
+    let rg = dec(g);
+    let rb = dec(b);
+    [
+        1.660_491 * rr - 0.587_641_1 * rg - 0.072_849_86 * rb,
+        -0.124_550_5 * rr + 1.132_899_9 * rg - 0.008_349_42 * rb,
+        -0.018_150_8 * rr - 0.100_578_9 * rg + 1.118_729_7 * rb,
+    ]
 }
 
 pub(super) fn hwb_to_srgb(h_deg: f32, w_frac: f32, b_frac: f32) -> [f32; 3] {

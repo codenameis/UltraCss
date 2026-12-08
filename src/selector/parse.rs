@@ -1,4 +1,4 @@
-use crate::tokenizer::{advance_escape, utf8_char_len};
+use crate::tokenizer::{advance_escape, ascii_lower_buf, unescape_css_ident, utf8_char_len};
 
 use super::atom::AtomTable;
 use super::bloom::AncestorBloom;
@@ -18,7 +18,7 @@ pub fn parse_selector_list_into(
     pool: &mut SelectorPool,
 ) -> Vec<Selector> {
     let mut hit_depth_limit = false;
-    parse_list_inner(raw, atoms, pool, 0, false, &mut hit_depth_limit)
+    parse_list_inner(raw, atoms, pool, 0, &mut hit_depth_limit)
 }
 
 fn parse_list_inner(
@@ -26,7 +26,6 @@ fn parse_list_inner(
     atoms: &mut AtomTable,
     pool: &mut SelectorPool,
     depth: usize,
-    allow_relative: bool,
     hit_depth_limit: &mut bool,
 ) -> Vec<Selector> {
     if depth >= MAX_SELECTOR_DEPTH {
@@ -39,9 +38,7 @@ fn parse_list_inner(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(sel) =
-            parse_single_selector(trimmed, atoms, pool, depth, allow_relative, hit_depth_limit)
-        {
+        if let Some(sel) = parse_single_selector(trimmed, atoms, pool, depth, hit_depth_limit) {
             out.push(sel);
         }
     }
@@ -53,7 +50,6 @@ fn parse_single_selector(
     atoms: &mut AtomTable,
     pool: &mut SelectorPool,
     depth: usize,
-    allow_relative: bool,
     hit_depth_limit: &mut bool,
 ) -> Option<Selector> {
     let mut compound_ranges_ltr: Vec<(Combinator, usize, usize)> = Vec::new();
@@ -75,25 +71,16 @@ fn parse_single_selector(
         if compound_ranges_ltr.is_empty() && pending_comb == Combinator::None {
             match bytes[i] {
                 b'>' => {
-                    if !allow_relative {
-                        valid = false;
-                    }
                     i += 1;
                     pending_comb = Combinator::Child;
                     continue;
                 }
                 b'+' => {
-                    if !allow_relative {
-                        valid = false;
-                    }
                     i += 1;
                     pending_comb = Combinator::NextSibling;
                     continue;
                 }
                 b'~' => {
-                    if !allow_relative {
-                        valid = false;
-                    }
                     i += 1;
                     pending_comb = Combinator::SubsequentSibling;
                     continue;
@@ -101,24 +88,27 @@ fn parse_single_selector(
                 _ => {}
             }
         }
-        let p_start = staged_words.len();
         if pseudo_element != PseudoElement::None {
             valid = false;
         }
+        let p_start = staged_words.len();
         while i < len {
             let b = bytes[i];
             if b.is_ascii_whitespace() || b == b'>' || b == b'+' || b == b'~' {
                 break;
             }
-            if pseudo_element != PseudoElement::None {
-                valid = false;
-            }
             match b {
                 b'*' => {
+                    if pseudo_element != PseudoElement::None {
+                        valid = false;
+                    }
                     staged_words.push(pack_op_header(OpTag::Universal, 0, 0));
                     i += 1;
                 }
                 b'.' => {
+                    if pseudo_element != PseudoElement::None {
+                        valid = false;
+                    }
                     i += 1;
                     let start = i;
                     i = scan_selector_ident(raw, bytes, i);
@@ -126,11 +116,15 @@ fn parse_single_selector(
                         valid = false;
                         break;
                     }
-                    let atom = atoms.intern(raw.get(start..i).unwrap_or(""));
+                    let ident = unescape_css_ident(raw.get(start..i).unwrap_or(""));
+                    let atom = atoms.intern(&ident);
                     staged_words.push(pack_op_header(OpTag::Class, 0, 0));
                     staged_words.push(atom);
                 }
                 b'#' => {
+                    if pseudo_element != PseudoElement::None {
+                        valid = false;
+                    }
                     i += 1;
                     let start = i;
                     i = scan_selector_ident(raw, bytes, i);
@@ -138,11 +132,15 @@ fn parse_single_selector(
                         valid = false;
                         break;
                     }
-                    let atom = atoms.intern(raw.get(start..i).unwrap_or(""));
+                    let ident = unescape_css_ident(raw.get(start..i).unwrap_or(""));
+                    let atom = atoms.intern(&ident);
                     staged_words.push(pack_op_header(OpTag::Id, 0, 0));
                     staged_words.push(atom);
                 }
                 b'[' => {
+                    if pseudo_element != PseudoElement::None {
+                        valid = false;
+                    }
                     let end = find_matching(raw, bytes, i, b'[', b']')?;
                     let inner = raw.get(i + 1..end).unwrap_or("");
                     push_attr_op(inner, atoms, pool, &mut staged_words);
@@ -158,7 +156,7 @@ fn parse_single_selector(
                         let end = find_matching(raw, bytes, i, b'(', b')')?;
                         let inner = raw.get(i + 1..end).unwrap_or("");
                         i = end + 1;
-                        if is_double {
+                        if is_double || pseudo_element != PseudoElement::None {
                             valid = false;
                             staged_words.push(pack_op_header(OpTag::Unsupported, 0, 0));
                         } else {
@@ -176,19 +174,32 @@ fn parse_single_selector(
                     } else if is_double || name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after") {
                         if pseudo_element != PseudoElement::None {
                             valid = false;
+                            staged_words.push(pack_op_header(OpTag::Unsupported, 0, 0));
                         } else if name.eq_ignore_ascii_case("before") {
                             pseudo_element = PseudoElement::Before;
                         } else if name.eq_ignore_ascii_case("after") {
                             pseudo_element = PseudoElement::After;
+                        } else if is_double && name.eq_ignore_ascii_case("placeholder") {
+                            pseudo_element = PseudoElement::Placeholder;
+                        } else if is_double && name.eq_ignore_ascii_case("selection") {
+                            pseudo_element = PseudoElement::Selection;
+                        } else if is_double && name.eq_ignore_ascii_case("backdrop") {
+                            pseudo_element = PseudoElement::Backdrop;
                         } else {
                             valid = false;
                             staged_words.push(pack_op_header(OpTag::Unsupported, 0, 0));
                         }
                     } else {
+                        if pseudo_element != PseudoElement::None {
+                            valid = false;
+                        }
                         push_simple_pseudo(name, &mut staged_words, &mut valid);
                     }
                 }
                 _ => {
+                    if pseudo_element != PseudoElement::None {
+                        valid = false;
+                    }
                     let start = i;
                     i = scan_selector_ident(raw, bytes, i);
                     if i == start {
@@ -196,7 +207,8 @@ fn parse_single_selector(
                         i += if b >= 0x80 { utf8_char_len(raw, i) } else { 1 };
                         break;
                     }
-                    let atom = atoms.intern_lower(raw.get(start..i).unwrap_or(""));
+                    let ident = unescape_css_ident(raw.get(start..i).unwrap_or(""));
+                    let atom = atoms.intern_lower(&ident);
                     staged_words.push(pack_op_header(OpTag::Tag, 0, 0));
                     staged_words.push(atom);
                 }
@@ -207,7 +219,6 @@ fn parse_single_selector(
             valid = false;
         }
         compound_ranges_ltr.push((pending_comb, p_start, p_end));
-        pending_comb = Combinator::None;
 
         let mut saw_ws = false;
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -237,9 +248,6 @@ fn parse_single_selector(
 
     if compound_ranges_ltr.is_empty() {
         return None;
-    }
-    if pending_comb != Combinator::None {
-        valid = false;
     }
 
     let compound_count = compound_ranges_ltr.len().min(u8::MAX as usize) as u8;
@@ -321,6 +329,7 @@ fn compute_selector_meta(pool: &SelectorPool, sel: &Selector) -> (u32, u128, boo
                 | SimpleOp::PseudoFlag(_)
                 | SimpleOp::Root
                 | SimpleOp::Host
+                | SimpleOp::Scope
                 | SimpleOp::Lang(_)
                 | SimpleOp::Dir(_)
                 | SimpleOp::Enabled
@@ -371,15 +380,30 @@ fn compute_selector_meta(pool: &SelectorPool, sel: &Selector) -> (u32, u128, boo
     (pack_specificity(id_cnt, class_cnt, type_cnt), bloom, structural)
 }
 
+#[inline(always)]
+fn pack_pseudo_flag_op(flag: u32) -> u32 {
+    pack_op_header(OpTag::PseudoFlag, flag.trailing_zeros() as u8, 0)
+}
+
 fn push_simple_pseudo(name: &str, out: &mut Vec<u32>, valid: &mut bool) {
-    let hdr = match name.to_ascii_lowercase().as_str() {
-        "hover" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::HOVER),
-        "active" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::ACTIVE),
-        "focus" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::FOCUS),
-        "focus-visible" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::FOCUS_VISIBLE),
-        "focus-within" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::FOCUS_WITHIN),
-        "disabled" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::DISABLED),
-        "checked" => pack_op_header(OpTag::PseudoFlag, 0, PseudoState::CHECKED),
+    let mut nbuf = [0u8; 24];
+    let hdr = match ascii_lower_buf(name, &mut nbuf).unwrap_or("") {
+        "hover" => pack_pseudo_flag_op(PseudoState::HOVER),
+        "active" => pack_pseudo_flag_op(PseudoState::ACTIVE),
+        "focus" => pack_pseudo_flag_op(PseudoState::FOCUS),
+        "focus-visible" => pack_pseudo_flag_op(PseudoState::FOCUS_VISIBLE),
+        "focus-within" => pack_pseudo_flag_op(PseudoState::FOCUS_WITHIN),
+        "disabled" => pack_pseudo_flag_op(PseudoState::DISABLED),
+        "checked" => pack_pseudo_flag_op(PseudoState::CHECKED),
+        "placeholder-shown" => pack_pseudo_flag_op(PseudoState::PLACEHOLDER_SHOWN),
+        "indeterminate" => pack_pseudo_flag_op(PseudoState::INDETERMINATE),
+        "read-only" => pack_pseudo_flag_op(PseudoState::READ_ONLY),
+        "read-write" => pack_pseudo_flag_op(PseudoState::READ_WRITE),
+        "required" => pack_pseudo_flag_op(PseudoState::REQUIRED),
+        "valid" => pack_pseudo_flag_op(PseudoState::VALID),
+        "invalid" => pack_pseudo_flag_op(PseudoState::INVALID),
+        "open" => pack_pseudo_flag_op(PseudoState::OPEN),
+        "modal" => pack_pseudo_flag_op(PseudoState::MODAL),
         "enabled" => pack_op_header(OpTag::Enabled, 0, 0),
         "link" => pack_op_header(OpTag::Link, 0, 0),
         "any-link" => pack_op_header(OpTag::AnyLink, 0, 0),
@@ -393,6 +417,7 @@ fn push_simple_pseudo(name: &str, out: &mut Vec<u32>, valid: &mut bool) {
         "last-of-type" => pack_op_header(OpTag::LastOfType, 0, 0),
         "only-of-type" => pack_op_header(OpTag::OnlyOfType, 0, 0),
         "host" => pack_op_header(OpTag::Host, 0, 0),
+        "scope" => pack_op_header(OpTag::Scope, 0, 0),
         "default" | "defined" => pack_op_header(OpTag::Unsupported, 0, 0),
         _ => {
             *valid = false;
@@ -419,32 +444,17 @@ fn push_fn_pseudo(
         out.push(pack_op_header(OpTag::Unsupported, 0, 0));
         return;
     }
-    match name.to_ascii_lowercase().as_str() {
+    let mut nbuf = [0u8; 24];
+    let nlow = ascii_lower_buf(name, &mut nbuf).unwrap_or("");
+    match nlow {
         "is" | "where" | "not" | "has" => {
-            let tag = match name.to_ascii_lowercase().as_str() {
+            let tag = match nlow {
                 "is" => OpTag::Is,
                 "where" => OpTag::Where,
                 "not" => OpTag::Not,
                 _ => OpTag::Has,
             };
-            let mut subs = parse_list_inner(
-                inner,
-                atoms,
-                pool,
-                depth + 1,
-                tag == OpTag::Has,
-                hit_depth_limit,
-            );
-            for sub in &mut subs {
-                if sub.pseudo_element != PseudoElement::None {
-                    sub.valid = false;
-                }
-            }
-            if matches!(tag, OpTag::Not | OpTag::Has)
-                && (subs.is_empty() || subs.iter().any(|s| !s.valid))
-            {
-                *valid = false;
-            }
+            let subs = parse_list_inner(inner, atoms, pool, depth + 1, hit_depth_limit);
             let lid = pool.push_sub_list(&subs);
             out.push(pack_op_header(tag, 0, 0));
             out.push(lid);
@@ -461,14 +471,17 @@ fn push_fn_pseudo(
                 out.push(sid);
             }
         }
-        "dir" => match inner.trim().to_ascii_lowercase().as_str() {
-            "rtl" => out.push(pack_op_header(OpTag::Dir, 1, 0)),
-            "ltr" => out.push(pack_op_header(OpTag::Dir, 0, 0)),
-            _ => {
+        "dir" => {
+            let dir_t = inner.trim();
+            if dir_t.eq_ignore_ascii_case("rtl") {
+                out.push(pack_op_header(OpTag::Dir, 1, 0));
+            } else if dir_t.eq_ignore_ascii_case("ltr") {
+                out.push(pack_op_header(OpTag::Dir, 0, 0));
+            } else {
                 *valid = false;
                 out.push(pack_op_header(OpTag::Unsupported, 0, 0));
             }
-        },
+        }
         "nth-child" => push_nth(inner, OpTag::NthChild, false, out, valid),
         "nth-last-child" => push_nth(inner, OpTag::NthChild, true, out, valid),
         "nth-of-type" => push_nth(inner, OpTag::NthOfType, false, out, valid),
@@ -492,17 +505,28 @@ fn push_nth(inner: &str, tag: OpTag, from_end: bool, out: &mut Vec<u32>, valid: 
 }
 
 fn parse_an_plus_b(raw: &str) -> Option<(i32, i32)> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s == "odd" {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("odd") {
         return Some((2, 1));
     }
-    if s == "even" {
+    if s.eq_ignore_ascii_case("even") {
         return Some((2, 0));
     }
     if let Ok(b) = s.parse::<i32>() {
         return Some((0, b));
     }
-    let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut nbuf = [0u8; 32];
+    let mut nlen = 0usize;
+    for b in s.bytes() {
+        if !b.is_ascii_whitespace() {
+            if nlen >= nbuf.len() {
+                return None;
+            }
+            nbuf[nlen] = b.to_ascii_lowercase();
+            nlen += 1;
+        }
+    }
+    let clean = core::str::from_utf8(nbuf.get(..nlen)?).ok()?;
     if let Some((a_part, b_part)) = clean.split_once('n') {
         let a = match a_part {
             "" | "+" => 1,
@@ -537,7 +561,15 @@ fn push_attr_op(inner: &str, atoms: &mut AtomTable, pool: &mut SelectorPool, out
     for &(sym, op) in &ops {
         if let Some((lhs, rhs)) = trimmed.split_once(sym) {
             let name = atoms.intern_lower(lhs.trim());
-            let val = rhs.trim().trim_matches('"').trim_matches('\'');
+            let rhs_t = rhs.trim();
+            let val = if rhs_t.len() >= 2
+                && ((rhs_t.starts_with('"') && rhs_t.ends_with('"'))
+                    || (rhs_t.starts_with('\'') && rhs_t.ends_with('\'')))
+            {
+                &rhs_t[1..rhs_t.len() - 1]
+            } else {
+                rhs_t
+            };
             let sid = pool.intern_str(val);
             out.push(pack_op_header(OpTag::Attr, op as u8, u16::from(ci)));
             out.push(name);

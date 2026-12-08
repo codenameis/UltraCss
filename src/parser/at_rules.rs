@@ -3,11 +3,17 @@ use super::decls::{
     split_declaration_with_tokens,
 };
 use super::index::StagingBuckets;
-use super::{ContainerRule, FontFaceRule, KeyframeStop, KeyframesRule, Stylesheet};
+use super::scope_import::{extract_url_fn, parse_optional_fn, parse_quoted_span};
+use super::{
+    ContainerRule, FontFaceRule, FontFaceSrc, KeyframeStop, KeyframesRule, Stylesheet,
+    parse_import_rule, parse_property_rule, parse_scope_rule,
+};
 use crate::bytecode::{DeclBlock, DeclarationPool};
-use crate::selector::{AtomTable, CascadeOrigin, SelectorPool, parse_selector_list_into};
-use crate::tokenizer::{Token, utf8_char_len};
-use crate::values::{compile_declaration, parse_font_family_list};
+use crate::selector::{
+    AtomTable, CascadeOrigin, SelectorPool, parse_selector_list_into,
+};
+use crate::tokenizer::{Token, ascii_lower_buf, utf8_char_len};
+use crate::values::{compile_declaration, parse_font_family_list, split_top_level_comma};
 
 const NORMAL_FONT_WEIGHT: f32 = 400.0;
 const BOLD_FONT_WEIGHT: f32 = 700.0;
@@ -27,38 +33,44 @@ impl Stylesheet {
         layer_order: u16,
         media_idx: Option<u16>,
         container_idx: Option<u16>,
+        scope_idx: Option<u16>,
+        parent_selector: &str,
         depth: usize,
         tok_buf: &mut Vec<Token>,
         staging: &mut StagingBuckets,
     ) -> usize {
         let (delim, next_pos) = scan_prelude_end(src, bytes, pos, end);
         let header = src.get(pos..next_pos).unwrap_or("").trim();
-        let lower = header.to_ascii_lowercase();
 
         match delim {
             Some(b';') => {
-                if let Some(rest) = lower.strip_prefix("@layer") {
+                if let Some(rest) = strip_at_kw(header, "@layer") {
                     for layer_name in rest.split(',') {
                         let _ = self.intern_layer(layer_name);
                     }
+                } else if strip_at_kw(header, "@import").is_some()
+                    && let Some(imp) = parse_import_rule(header)
+                {
+                    if let Some(ref layer_name) = imp.layer
+                        && !layer_name.is_empty()
+                    {
+                        let _ = self.intern_layer(layer_name);
+                    }
+                    self.imports.push(imp);
                 }
                 (next_pos + 1).min(end)
             }
             Some(b'{') => {
                 let body_start = next_pos + 1;
                 let body_end = find_matching_brace(src, bytes, body_start, end).unwrap_or(end);
-                if let Some(rest) = header.strip_prefix("@layer").or_else(|| {
-                    lower
-                        .starts_with("@layer")
-                        .then(|| header.get(6..).unwrap_or(""))
-                }) {
+                if let Some(rest) = strip_at_kw(header, "@layer") {
                     let layer_name = rest.trim();
                     let new_layer = if layer_name.is_empty() {
                         layer_order
                     } else {
                         self.intern_layer(layer_name)
                     };
-                    self.parse_block(
+                    self.parse_at_rule_body(
                         src,
                         bytes,
                         body_start,
@@ -67,15 +79,16 @@ impl Stylesheet {
                         new_layer,
                         media_idx,
                         container_idx,
-                        "",
-                        depth + 1,
+                        scope_idx,
+                        parent_selector,
+                        depth,
                         tok_buf,
                         staging,
                     );
-                } else if lower.starts_with("@media") {
-                    let q = header.get(6..).unwrap_or("").trim();
-                    let new_media = Some(self.intern_media(q));
-                    self.parse_block(
+                } else if let Some(q_raw) = strip_at_kw(header, "@media") {
+                    let q = q_raw.trim();
+                    let new_media = Some(self.intern_media_with_parent(q, media_idx));
+                    self.parse_at_rule_body(
                         src,
                         bytes,
                         body_start,
@@ -84,15 +97,16 @@ impl Stylesheet {
                         layer_order,
                         new_media,
                         container_idx,
-                        "",
-                        depth + 1,
+                        scope_idx,
+                        parent_selector,
+                        depth,
                         tok_buf,
                         staging,
                     );
-                } else if lower.starts_with("@supports") {
-                    let cond = header.get(9..).unwrap_or("").trim();
+                } else if let Some(cond_raw) = strip_at_kw(header, "@supports") {
+                    let cond = cond_raw.trim();
                     if eval_supports_condition(cond, &mut self.atoms, tok_buf) {
-                        self.parse_block(
+                        self.parse_at_rule_body(
                             src,
                             bytes,
                             body_start,
@@ -101,13 +115,15 @@ impl Stylesheet {
                             layer_order,
                             media_idx,
                             container_idx,
-                            "",
-                            depth + 1,
+                            scope_idx,
+                            parent_selector,
+                            depth,
                             tok_buf,
                             staging,
                         );
                     }
-                } else if lower.starts_with("@keyframes") || lower.starts_with("@-webkit-keyframes")
+                } else if strip_at_kw(header, "@keyframes").is_some()
+                    || strip_at_kw(header, "@-webkit-keyframes").is_some()
                 {
                     let name = header.split_whitespace().nth(1).unwrap_or("").to_owned();
                     if !name.is_empty() {
@@ -122,11 +138,82 @@ impl Stylesheet {
                         self.keyframes.push(name);
                         self.keyframe_rules.push(kf_rule);
                     }
-                } else if lower.starts_with("@font-face") {
+                } else if strip_at_kw(header, "@font-face").is_some() {
                     let ff = parse_font_face_body(src, bytes, body_start, body_end, tok_buf);
                     self.font_faces.push(ff);
-                } else if lower.starts_with("@container") {
-                    let raw_header = header.get(10..).unwrap_or("").trim();
+                } else if strip_at_kw(header, "@property").is_some() {
+                    let body = src.get(body_start..body_end).unwrap_or("");
+                    if let Some(mut prop_rule) = parse_property_rule(header, body, tok_buf) {
+                        prop_rule.name_atom = self.atoms.intern(&prop_rule.name);
+                        prop_rule.media_idx = media_idx;
+                        if let Some(pos) = self.registered_properties.iter().position(|existing| {
+                            existing.name_atom == prop_rule.name_atom
+                                && existing.media_idx == prop_rule.media_idx
+                        }) {
+                            self.registered_properties.remove(pos);
+                        }
+                        self.registered_properties.push(prop_rule);
+                    }
+                } else if strip_at_kw(header, "@scope").is_some() {
+                    let r0 = self.rules.len();
+                    if let Some(mut s_rule) = parse_scope_rule(
+                        header,
+                        parent_selector,
+                        scope_idx,
+                        r0,
+                        &mut self.atoms,
+                        &mut self.selector_pool,
+                    ) {
+                        if s_rule.start.is_none() && !parent_selector.is_empty() {
+                            let parsed = parse_selector_list_into(
+                                parent_selector,
+                                &mut self.atoms,
+                                &mut self.selector_pool,
+                            );
+                            if !parsed.is_empty() && parsed.iter().any(|s| s.valid) {
+                                s_rule.start = Some(parsed);
+                            }
+                        }
+                        if let Some(ref starts) = s_rule.start {
+                            for sel in starts {
+                                self.invalidation
+                                    .record_scope_selector(sel, &self.selector_pool);
+                            }
+                        }
+                        if let Some(ref ends) = s_rule.end {
+                            for sel in ends {
+                                self.invalidation
+                                    .record_scope_selector(sel, &self.selector_pool);
+                            }
+                        }
+                        let next_s_idx = (self.scope_rules.len() < u16::MAX as usize).then(|| {
+                            let idx = self.scope_rules.len() as u16;
+                            self.scope_rules.push(s_rule);
+                            idx
+                        });
+                        self.parse_block(
+                            src,
+                            bytes,
+                            body_start,
+                            body_end,
+                            origin,
+                            layer_order,
+                            media_idx,
+                            container_idx,
+                            next_s_idx.or(scope_idx),
+                            parent_selector,
+                            depth + 1,
+                            tok_buf,
+                            staging,
+                        );
+                        if let Some(s_idx) = next_s_idx
+                            && let Some(sr) = self.scope_rules.get_mut(s_idx as usize)
+                        {
+                            sr.rule_range.1 = self.rules.len();
+                        }
+                    }
+                } else if let Some(raw_hdr_rest) = strip_at_kw(header, "@container") {
+                    let raw_header = raw_hdr_rest.trim();
                     let (name, query) = parse_container_header(raw_header);
                     let r0 = self.rules.len();
                     let next_c_idx = (self.container_rules.len() < u16::MAX as usize).then(|| {
@@ -139,7 +226,7 @@ impl Stylesheet {
                         });
                         idx
                     });
-                    self.parse_block(
+                    self.parse_at_rule_body(
                         src,
                         bytes,
                         body_start,
@@ -148,8 +235,9 @@ impl Stylesheet {
                         layer_order,
                         media_idx,
                         next_c_idx.or(container_idx),
-                        "",
-                        depth + 1,
+                        scope_idx,
+                        parent_selector,
+                        depth,
                         tok_buf,
                         staging,
                     );
@@ -162,6 +250,59 @@ impl Stylesheet {
                 (body_end + 1).min(end)
             }
             _ => (next_pos + 1).min(end),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn parse_at_rule_body(
+        &mut self,
+        src: &str,
+        bytes: &[u8],
+        body_start: usize,
+        body_end: usize,
+        origin: CascadeOrigin,
+        layer_order: u16,
+        media_idx: Option<u16>,
+        container_idx: Option<u16>,
+        scope_idx: Option<u16>,
+        parent_selector: &str,
+        depth: usize,
+        tok_buf: &mut Vec<Token>,
+        staging: &mut StagingBuckets,
+    ) {
+        if parent_selector.is_empty() {
+            self.parse_block(
+                src,
+                bytes,
+                body_start,
+                body_end,
+                origin,
+                layer_order,
+                media_idx,
+                container_idx,
+                scope_idx,
+                "",
+                depth + 1,
+                tok_buf,
+                staging,
+            );
+        } else {
+            self.parse_qualified_rule(
+                src,
+                bytes,
+                "&",
+                body_start,
+                body_end,
+                origin,
+                layer_order,
+                media_idx,
+                container_idx,
+                scope_idx,
+                parent_selector,
+                depth + 1,
+                tok_buf,
+                staging,
+            );
         }
     }
 
@@ -221,7 +362,7 @@ impl Stylesheet {
 
 fn parse_container_header(raw: &str) -> (Option<String>, String) {
     let t = raw.trim();
-    if t.starts_with('(') || t.to_ascii_lowercase().starts_with("not ") || t.is_empty() {
+    if t.starts_with('(') || t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("not ")) || t.is_empty() {
         return (None, t.to_owned());
     }
     if let Some(paren_pos) = t.find('(') {
@@ -232,7 +373,7 @@ fn parse_container_header(raw: &str) -> (Option<String>, String) {
             && !first.eq_ignore_ascii_case("not")
             && !first.eq_ignore_ascii_case("and")
             && !first.eq_ignore_ascii_case("or")
-            && !first.to_ascii_lowercase().starts_with("style(")
+            && !first.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("style("))
         {
             return (Some(first.to_owned()), rest.to_owned());
         }
@@ -259,7 +400,8 @@ fn parse_font_face_body(
         };
         let decl_str = src.get(p..d_end).unwrap_or("");
         if let Some((name, val, _)) = split_declaration_with_tokens(decl_str, tok_buf) {
-            match name.to_ascii_lowercase().as_str() {
+            let mut nbuf = [0u8; 24];
+            match ascii_lower_buf(name, &mut nbuf).unwrap_or("") {
                 "font-family" => {
                     let parsed = parse_font_family_list(val);
                     ff.font_family = parsed
@@ -346,10 +488,12 @@ fn parse_unicode_range_list(val: &str, out: &mut Vec<(u32, u32)>) {
 }
 
 fn parse_single_weight(tok: &str) -> Option<f32> {
-    match tok.to_ascii_lowercase().as_str() {
-        "normal" => Some(NORMAL_FONT_WEIGHT),
-        "bold" => Some(BOLD_FONT_WEIGHT),
-        _ => tok.parse::<f32>().ok().filter(|w| w.is_finite() && *w >= 1.0 && *w <= 1000.0),
+    if tok.eq_ignore_ascii_case("normal") {
+        Some(NORMAL_FONT_WEIGHT)
+    } else if tok.eq_ignore_ascii_case("bold") {
+        Some(BOLD_FONT_WEIGHT)
+    } else {
+        tok.parse::<f32>().ok().filter(|w| w.is_finite() && *w >= 1.0 && *w <= 1000.0)
     }
 }
 
@@ -369,7 +513,8 @@ fn parse_single_stretch(tok: &str) -> Option<f32> {
     if let Some(pct) = tok.strip_suffix('%') {
         return pct.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
     }
-    let val = match tok.to_ascii_lowercase().as_str() {
+    let mut sbuf = [0u8; 20];
+    let val = match ascii_lower_buf(tok, &mut sbuf)? {
         "ultra-condensed" => 50.0,
         "extra-condensed" => 62.5,
         "condensed" => 75.0,
@@ -449,7 +594,7 @@ pub fn eval_supports_condition(raw: &str, atoms: &mut AtomTable, tok_buf: &mut V
     if let Some(rest) = strip_leading_kw(s, "not") {
         return !eval_supports_condition(rest, atoms, tok_buf);
     }
-    if let Some(inner) = s.strip_prefix("selector(").and_then(|r| r.strip_suffix(')')) {
+    if let Some(inner) = strip_ci_fn(s, "selector(") {
         let mut scratch_sel = SelectorPool::new();
         let sels = parse_selector_list_into(inner.trim(), atoms, &mut scratch_sel);
         return !sels.is_empty() && sels.iter().all(|sel| sel.valid);
@@ -544,3 +689,100 @@ fn split_supports_keyword<'a>(s: &'a str, kw: &str) -> Option<Vec<&'a str>> {
     parts.push(s.get(start..).unwrap_or("").trim());
     Some(parts)
 }
+
+/// Parses a `@font-face` `src` descriptor string into structured [`FontFaceSrc`] components
+/// (`url(...)` with optional `format(...)`/`tech(...)`, or `local(...)`).
+pub fn parse_font_face_src(raw: &str) -> Vec<FontFaceSrc> {
+    split_top_level_comma(raw)
+        .into_iter()
+        .filter_map(parse_font_face_src_item)
+        .collect()
+}
+
+fn parse_font_face_src_item(item: &str) -> Option<FontFaceSrc> {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((inner, rest)) = parse_optional_fn(trimmed, "local(") {
+        if !rest.trim().is_empty() {
+            return None;
+        }
+        return decode_font_face_param_value(&inner, false).map(FontFaceSrc::Local);
+    }
+    let (url, mut rest) = extract_url_fn(trimmed)?;
+    if url.is_empty() {
+        return None;
+    }
+    let mut format: Option<String> = None;
+    let mut tech: Vec<String> = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return Some(FontFaceSrc::Url { url, format, tech });
+        }
+        if let Some((fmt_inner, next_rest)) = parse_optional_fn(rest, "format(") {
+            if format.is_some() {
+                return None;
+            }
+            format = Some(decode_font_face_param_value(&fmt_inner, true)?);
+            rest = next_rest;
+        } else if let Some((tech_inner, next_rest)) = parse_optional_fn(rest, "tech(") {
+            if tech_inner.trim().is_empty() {
+                return None;
+            }
+            for raw_tech in split_top_level_comma(&tech_inner) {
+                tech.push(decode_font_face_param_value(raw_tech.trim(), true)?);
+            }
+            rest = next_rest;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn decode_font_face_param_value(raw: &str, single_ident: bool) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.starts_with('"') || t.starts_with('\'') {
+        let (decoded, end) = parse_quoted_span(t, 0)?;
+        if !t.get(end + 1..).unwrap_or("").trim().is_empty() || decoded.is_empty() {
+            return None;
+        }
+        return Some(decoded);
+    }
+    if single_ident {
+        if t.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        return Some(t.to_owned());
+    }
+    let normalized = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+#[inline]
+fn strip_at_kw<'a>(header: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = header.get(kw.len()..)?;
+    if !header.get(..kw.len())?.eq_ignore_ascii_case(kw) {
+        return None;
+    }
+    match rest.as_bytes().first().copied() {
+        None => Some(rest),
+        Some(b) if b.is_ascii_whitespace() || matches!(b, b'(' | b'"' | b'\'' | b':') => {
+            Some(rest)
+        }
+        Some(_) => None,
+    }
+}
+
+#[inline]
+fn strip_ci_fn<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() <= prefix.len() || !s.get(..prefix.len())?.eq_ignore_ascii_case(prefix) {
+        return None;
+    }
+    s.get(prefix.len()..)?.strip_suffix(')')
+}
+

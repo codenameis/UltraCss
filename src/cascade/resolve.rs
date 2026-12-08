@@ -1,11 +1,11 @@
-use crate::arena::{HANDLE_ID_MAX, NodeStyleHandle, RULE_NODE_UNSHARED, StyleArena};
+use crate::arena::{NodeStyleHandle, RULE_NODE_UNSHARED, StyleArena};
 use crate::error::CssError;
 use crate::i18n::FontMetricsProvider;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
 use crate::media::{MediaActiveMask, MediaEnv};
 use crate::parser::{RULE_FLAG_HAS_IMPORTANT, Stylesheet, UNLAYERED_LAYER, parse_inline_declarations};
 use crate::registry::PROP_FONT_SIZE;
-use crate::selector::{CascadeOrigin, ElementView, matches_selector};
+use crate::selector::{CascadeOrigin, ElementView, PSEUDO_ELEMENT_SLOTS, PseudoElement};
 
 use super::ancestor_chain::SharingCache;
 use super::apply::apply_cascade;
@@ -16,13 +16,15 @@ use super::diff::{diff_and_classify, is_prop_changed};
 use super::rule_tree::{intern_rule_path, reconstruct_rules_from_node};
 use super::structural::{
     compute_structural_sig, enqueue_subtree_for_depth, has_pool_importance,
-    intern_ancestor_chain_for_parent, node_depth_exact, sync_node_pseudos,
+    intern_ancestor_chain_for_parent, node_depth_exact, passes_rule_fast_header,
+    sync_node_pseudos,
 };
+use super::scope::{evaluate_rule_scope_and_match, sort_ordered_rules};
 use super::{CascadeRuleEntry, INLINE_RULE_IDX, RestyleBuffer, RestyleSummary, RestyledNode, StyleEngine};
 
-type PseudoPair = (u32, u32);
-type CustomCascadeTuple = (u32, u32, u32, Option<PseudoPair>, Option<PseudoPair>);
-type FullCascadeTuple = (u32, u32, u32, Option<PseudoPair>, Option<PseudoPair>, bool);
+type PseudoPairArray = [Option<(u32, u32)>; PSEUDO_ELEMENT_SLOTS];
+type CustomCascadeTuple = (u32, u32, u32, PseudoPairArray);
+type FullCascadeTuple = (u32, u32, u32, PseudoPairArray, bool);
 
 impl StyleEngine {
     #[expect(clippy::too_many_arguments)]
@@ -130,7 +132,6 @@ impl StyleEngine {
             layout_damage: (union_damage & crate::arena::DAMAGE_LAYOUT) != 0,
             composite_only: union_damage == crate::arena::DAMAGE_COMPOSITE,
             container_reruns,
-            compaction_recommended: arena.pressure().compaction_recommended,
         })
     }
 
@@ -154,15 +155,6 @@ impl StyleEngine {
         E: ElementView<'a>,
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
-        if nid > HANDLE_ID_MAX as usize {
-            return Err(CssError::ArenaCapacityExceeded {
-                arena: "handles",
-                limit: HANDLE_ID_MAX,
-            });
-        }
-        let Some((elem, parent_id_opt)) = get_elem(nid) else {
-            return Ok(0);
-        };
         if nid >= self.scratch.restyle_epoch_marks.len() {
             self.scratch.restyle_epoch_marks.resize(nid + 1, 0);
         }
@@ -170,15 +162,21 @@ impl StyleEngine {
             return Ok(0);
         }
         self.scratch.restyle_epoch_marks[nid] = restyle_epoch;
+
+        let Some((elem, parent_id_opt)) = get_elem(nid) else {
+            return Ok(0);
+        };
         let old_inh_id = arena.handles.get(nid).map_or(0, |h| h.inherited_id());
         let parent_handle = parent_id_opt
             .and_then(|pid| arena.handles.get(pid).copied())
             .unwrap_or_default();
         let parent_chain = elem.parent().map_or(0, |p| {
+            self.scratch.ensure_container_index(sheet);
             intern_ancestor_chain_for_parent(
                 p,
                 &mut self.scratch.chain_table,
                 &mut self.scratch.container_ancestors_buf,
+                &self.scratch.container_index,
                 sheet,
                 env,
                 arena,
@@ -201,27 +199,11 @@ impl StyleEngine {
             None,
             &mut node_changed,
         )?;
-        if nid >= self.scratch.restyle_buf_slots.len() {
-            self.scratch.restyle_buf_slots.resize(nid + 1, (0, 0));
-        }
-        let buf_epoch = self.scratch.restyle_buf_epoch;
-        let slot_entry = &mut self.scratch.restyle_buf_slots[nid];
-        if buf_epoch != 0 && slot_entry.0 == buf_epoch {
-            if let Some(existing) = buf.nodes.get_mut(slot_entry.1 as usize) {
-                existing.damage |= node_damage;
-                for (dst, &src) in existing.changed_mask.iter_mut().zip(node_changed.iter()) {
-                    *dst |= src;
-                }
-            }
-        } else {
-            let slot_idx = buf.nodes.len() as u32;
-            *slot_entry = (buf_epoch, slot_idx);
-            buf.nodes.push(RestyledNode {
-                node_id: nid,
-                damage: node_damage,
-                changed_mask: node_changed,
-            });
-        }
+        buf.nodes.push(RestyledNode {
+            node_id: nid,
+            damage: node_damage,
+            changed_mask: node_changed,
+        });
 
         let new_inh_id = arena.handles.get(nid).map_or(0, |h| h.inherited_id());
         let root_fs_changed = elem.is_root()
@@ -257,25 +239,30 @@ impl StyleEngine {
     ) -> Result<u8, CssError> {
         self.stats.nodes_styled += 1;
         let old_handle = arena.handles.get(node_id).copied().unwrap_or_default();
-        let old_before = diff_changes
-            .then(|| arena.pseudo_style(true, node_id as u32))
-            .flatten();
-        let old_after = diff_changes
-            .then(|| arena.pseudo_style(false, node_id as u32))
-            .flatten();
+        let old_pseudos: PseudoPairArray = if diff_changes {
+            core::array::from_fn(|i| {
+                arena.pseudo_style(PseudoElement::ALL_GENERATED[i], node_id as u32)
+            })
+        } else {
+            [None; PSEUDO_ELEMENT_SLOTS]
+        };
 
         let root_metrics = arena.root_metrics;
         let root_fs = arena.root_font_px;
-        let c_state = resolve_element_container_state_into(
-            elem,
-            sheet,
-            arena,
-            root_fs,
-            env.viewport_w,
-            env.viewport_h,
-            root_metrics,
-            &mut self.scratch.container_ancestors_buf,
-        );
+        let c_state = {
+            self.scratch.ensure_container_index(sheet);
+            resolve_element_container_state_into(
+                elem,
+                sheet,
+                &self.scratch.container_index,
+                arena,
+                root_fs,
+                env.viewport_w,
+                env.viewport_h,
+                root_metrics,
+                &mut self.scratch.container_ancestors_buf,
+            )
+        };
 
         let self_lang_id = match elem.lang() {
             Some(l) => {
@@ -304,7 +291,7 @@ impl StyleEngine {
             *slot = self_chain_id;
         }
 
-        let (inh_id, non_inh_id, rn_id, before_pair, after_pair) = if custom_only_skip_match
+        let (inh_id, non_inh_id, rn_id, pseudo_pairs) = if custom_only_skip_match
             && old_handle.rule_node_id() != RULE_NODE_UNSHARED
         {
             let res = self.cascade_node_custom_var_only(
@@ -318,7 +305,7 @@ impl StyleEngine {
                 metrics,
                 arena,
             )?;
-            sync_node_pseudos(node_id, res.3, res.4, diff_changes, arena);
+            sync_node_pseudos(node_id, &res.3, diff_changes, arena);
             res
         } else {
             let struct_sig = compute_structural_sig(
@@ -345,13 +332,12 @@ impl StyleEngine {
                 && let Some(slot) = self.scratch.sharing_cache.lookup(key)
             {
                 self.stats.style_sharing_hits += 1;
-                sync_node_pseudos(node_id, slot.before_pair, slot.after_pair, diff_changes, arena);
+                sync_node_pseudos(node_id, &slot.pseudo_pairs, diff_changes, arena);
                 (
                     slot.inherited_id,
                     slot.non_inherited_id,
                     slot.rule_node_id,
-                    slot.before_pair,
-                    slot.after_pair,
+                    slot.pseudo_pairs,
                 )
             } else {
                 self.stats.style_sharing_misses += 1;
@@ -365,15 +351,15 @@ impl StyleEngine {
                     metrics,
                     arena,
                 )?;
-                sync_node_pseudos(node_id, res.3, res.4, diff_changes, arena);
+                sync_node_pseudos(node_id, &res.3, diff_changes, arena);
                 if let Some(ref key) = share_key
-                    && !res.5
+                    && !res.4
                 {
                     self.scratch
                         .sharing_cache
-                        .insert(key, res.0, res.1, res.2, res.3, res.4);
+                        .insert(key, res.0, res.1, res.2, res.3);
                 }
-                (res.0, res.1, res.2, res.3, res.4)
+                (res.0, res.1, res.2, res.3)
             }
         };
 
@@ -384,10 +370,8 @@ impl StyleEngine {
                 old_handle.non_inherited_id(),
                 inh_id,
                 non_inh_id,
-                old_before,
-                before_pair,
-                old_after,
-                after_pair,
+                &old_pseudos,
+                &pseudo_pairs,
                 &mut self.scratch.diff_cold_prev,
                 &mut self.scratch.diff_cold_next,
                 changed_mask_out,
@@ -396,23 +380,17 @@ impl StyleEngine {
             0
         };
 
-        if node_id >= arena.handles.len() {
-            let new_len = node_id
-                .checked_add(1)
-                .filter(|&n| n - 1 <= HANDLE_ID_MAX as usize)
-                .ok_or(CssError::ArenaCapacityExceeded {
-                    arena: "handles",
-                    limit: HANDLE_ID_MAX,
-                })?;
-            arena.handles.resize(new_len, NodeStyleHandle::default());
+        let pseudo_raw = elem.pseudo_state().0;
+        if let Some(slot) = arena.handles.get_mut(node_id) {
+            *slot = NodeStyleHandle::try_new(
+                inh_id,
+                non_inh_id,
+                rn_id,
+                (pseudo_raw & 0xFFFF) as u16,
+                damage,
+            )?;
         }
-        arena.handles[node_id] = NodeStyleHandle::try_new(
-            inh_id,
-            non_inh_id,
-            rn_id,
-            elem.pseudo_state().0,
-            damage,
-        )?;
+        arena.set_node_pseudo_state_hi(node_id, (pseudo_raw >> 16) as u16);
         Ok(damage)
     }
 
@@ -453,6 +431,7 @@ impl StyleEngine {
             c_state.cq_dims,
             sheet,
             env,
+            media_mask,
             metrics,
             arena,
         )?;
@@ -467,33 +446,23 @@ impl StyleEngine {
             .copied()
             .unwrap_or_else(|| arena.initial_non_inherited());
         let bloom = elem.parent_bloom();
-        let before_pair = self.cascade_pseudo(
-            elem,
-            bloom,
-            c_state,
-            elem_inh,
-            elem_non_inh,
-            sheet,
-            env,
-            media_mask,
-            metrics,
-            arena,
-            true,
-        )?;
-        let after_pair = self.cascade_pseudo(
-            elem,
-            bloom,
-            c_state,
-            elem_inh,
-            elem_non_inh,
-            sheet,
-            env,
-            media_mask,
-            metrics,
-            arena,
-            false,
-        )?;
-        Ok((inh_id, non_inh_id, rn_id, before_pair, after_pair))
+        let mut pseudo_pairs = [None; PSEUDO_ELEMENT_SLOTS];
+        for (slot_idx, &pe) in PseudoElement::ALL_GENERATED.iter().enumerate() {
+            pseudo_pairs[slot_idx] = self.cascade_pseudo(
+                elem,
+                bloom,
+                c_state,
+                elem_inh,
+                elem_non_inh,
+                sheet,
+                env,
+                media_mask,
+                metrics,
+                arena,
+                pe,
+            )?;
+        }
+        Ok((inh_id, non_inh_id, rn_id, pseudo_pairs))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -514,16 +483,30 @@ impl StyleEngine {
         self.scratch.ordered_rules.clear();
         let len = self.scratch.matched_indices.len();
         let mut uses_cq_units = false;
+        let bloom_lo = bloom.low();
+        let bloom_hi = bloom.high();
+        let pseudo_raw = elem.pseudo_state().0;
+        let elem_pseudo_lo = (pseudo_raw & 0xFFFF) as u16;
+        let elem_pseudo_hi = (pseudo_raw >> 16) as u16;
         for i in 0..len {
             let Some(&rule_idx) = self.scratch.matched_indices.get(i) else {
                 continue;
             };
+            if !passes_rule_fast_header(
+                sheet,
+                rule_idx,
+                bloom_lo,
+                bloom_hi,
+                elem_pseudo_lo,
+                elem_pseudo_hi,
+                media_mask,
+                Some(&mut self.stats.bloom_rejected_candidates),
+            ) {
+                continue;
+            }
             let Some(rule) = sheet.rules.get(rule_idx as usize) else {
                 continue;
             };
-            if !media_mask.is_active(rule.media_idx) {
-                continue;
-            }
             if rule.container_idx.is_some()
                 && !is_rule_container_active(
                     rule.container_idx,
@@ -535,11 +518,9 @@ impl StyleEngine {
             {
                 continue;
             }
-            if !bloom.might_contain(rule.selector.required_bloom) {
-                self.stats.bloom_rejected_candidates += 1;
-                continue;
-            }
-            if matches_selector(&sheet.selector_pool, &rule.selector, elem, bloom) {
+            if let Some(scope_prox) =
+                evaluate_rule_scope_and_match(rule.scope_idx, &rule.selector, elem, bloom, sheet)
+            {
                 self.stats.rules_matched += 1;
                 uses_cq_units |= (rule.flags & crate::parser::RULE_FLAG_USES_CQ_UNITS) != 0;
                 self.scratch.ordered_rules.push(CascadeRuleEntry {
@@ -549,6 +530,7 @@ impl StyleEngine {
                     origin: rule.origin,
                     layer_order: rule.layer_order,
                     is_inline: false,
+                    scope_proximity: scope_prox,
                 });
                 if (rule.flags & RULE_FLAG_HAS_IMPORTANT) != 0 {
                     self.scratch.ordered_rules.push(CascadeRuleEntry {
@@ -558,14 +540,13 @@ impl StyleEngine {
                         origin: rule.origin,
                         layer_order: rule.layer_order,
                         is_inline: false,
+                        scope_proximity: scope_prox,
                     });
                 }
             }
         }
 
-        self.scratch
-            .ordered_rules
-            .sort_unstable_by_key(|r| core::cmp::Reverse(r.key));
+        sort_ordered_rules(&mut self.scratch.ordered_rules);
         let rn_id = intern_rule_path(arena, &self.scratch.ordered_rules)?;
         self.append_inline_style_entries(elem, sheet);
 
@@ -590,6 +571,7 @@ impl StyleEngine {
             c_state.cq_dims,
             sheet,
             env,
+            media_mask,
             metrics,
             arena,
         )?;
@@ -604,33 +586,23 @@ impl StyleEngine {
             .get(non_inh_id as usize)
             .copied()
             .unwrap_or_else(|| arena.initial_non_inherited());
-        let before_pair = self.cascade_pseudo(
-            elem,
-            bloom,
-            c_state,
-            elem_inh,
-            elem_non_inh,
-            sheet,
-            env,
-            media_mask,
-            metrics,
-            arena,
-            true,
-        )?;
-        let after_pair = self.cascade_pseudo(
-            elem,
-            bloom,
-            c_state,
-            elem_inh,
-            elem_non_inh,
-            sheet,
-            env,
-            media_mask,
-            metrics,
-            arena,
-            false,
-        )?;
-        Ok((inh_id, non_inh_id, rn_id, before_pair, after_pair, uses_cq_units))
+        let mut pseudo_pairs = [None; PSEUDO_ELEMENT_SLOTS];
+        for (slot_idx, &pe) in PseudoElement::ALL_GENERATED.iter().enumerate() {
+            pseudo_pairs[slot_idx] = self.cascade_pseudo(
+                elem,
+                bloom,
+                c_state,
+                elem_inh,
+                elem_non_inh,
+                sheet,
+                env,
+                media_mask,
+                metrics,
+                arena,
+                pe,
+            )?;
+        }
+        Ok((inh_id, non_inh_id, rn_id, pseudo_pairs, uses_cq_units))
     }
 
     fn append_inline_style_entries<'a, E: ElementView<'a>>(
@@ -653,10 +625,10 @@ impl StyleEngine {
             );
             let inline_has_normal = has_pool_importance(&self.scratch.inline_pool, false)
                 || self.scratch.inline_customs.iter().any(|c| !c.important)
-                || self.scratch.inline_named_raw.iter().any(|c| !c.important);
+                || self.scratch.inline_named_raw.iter().any(|c| !c.4);
             let inline_has_imp = has_pool_importance(&self.scratch.inline_pool, true)
                 || self.scratch.inline_customs.iter().any(|c| c.important)
-                || self.scratch.inline_named_raw.iter().any(|c| c.important);
+                || self.scratch.inline_named_raw.iter().any(|c| c.4);
 
             if inline_has_normal {
                 let norm_pos = self
@@ -674,6 +646,7 @@ impl StyleEngine {
                         origin: CascadeOrigin::Author,
                         layer_order: UNLAYERED_LAYER,
                         is_inline: true,
+                        scope_proximity: u16::MAX,
                     },
                 );
             }
@@ -693,6 +666,7 @@ impl StyleEngine {
                         origin: CascadeOrigin::Author,
                         layer_order: UNLAYERED_LAYER,
                         is_inline: true,
+                        scope_proximity: u16::MAX,
                     },
                 );
             }

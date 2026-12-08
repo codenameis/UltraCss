@@ -1,4 +1,4 @@
-use crate::bytecode::RelLengthUnit;
+use crate::tokenizer::{RelLengthUnit, ascii_lower_buf};
 use crate::i18n::FontMetrics;
 
 /// Maximum nested expression / function depth inside CSS math functions.
@@ -16,7 +16,6 @@ const CH_FALLBACK_RATIO: f32 = 0.5;
 const EX_FALLBACK_RATIO: f32 = 0.5;
 const CAP_FALLBACK_RATIO: f32 = 0.7;
 const LH_FALLBACK_RATIO: f32 = 1.2;
-const GRAD_TO_DEG: f32 = 0.9;
 
 /// Evaluation context for relative CSS lengths (`em`, `rem`, `vw`, `vh`, `%`, font & container units).
 #[derive(Clone, Copy, Debug)]
@@ -31,8 +30,6 @@ pub struct CalcContext {
     pub container_h_px: Option<f32>,
     pub container_inline_px: Option<f32>,
     pub container_block_px: Option<f32>,
-    /// Optional percentage reference base in px when known during cascade (e.g. `font-size` / `line-height`).
-    pub pct_base_px: Option<f32>,
 }
 
 impl Default for CalcContext {
@@ -48,7 +45,6 @@ impl Default for CalcContext {
             container_h_px: None,
             container_inline_px: None,
             container_block_px: None,
-            pct_base_px: None,
         }
     }
 }
@@ -90,65 +86,82 @@ struct CalcPair {
     num: f32,
     has_dim: bool,
     has_pct: bool,
-    deferred_pct: bool,
+    has_angle: bool,
 }
 
 impl CalcPair {
     fn scalar(v: f32) -> Self {
-        Self { px: 0.0, pct: 0.0, num: v, has_dim: false, has_pct: false, deferred_pct: false }
+        Self { px: 0.0, pct: 0.0, num: v, has_dim: false, has_pct: false, has_angle: false }
     }
 
     fn px(v: f32) -> Self {
-        Self { px: v, pct: 0.0, num: 0.0, has_dim: true, has_pct: false, deferred_pct: false }
+        Self { px: v, pct: 0.0, num: 0.0, has_dim: true, has_pct: false, has_angle: false }
     }
 
     fn pct(v: f32) -> Self {
-        Self { px: 0.0, pct: v, num: 0.0, has_dim: false, has_pct: true, deferred_pct: false }
+        Self { px: 0.0, pct: v, num: 0.0, has_dim: false, has_pct: true, has_angle: false }
     }
 
-    fn deferred() -> Self {
-        Self { px: 0.0, pct: 0.0, num: 0.0, has_dim: true, has_pct: true, deferred_pct: true }
+    fn angle(rad: f32) -> Self {
+        Self { px: 0.0, pct: 0.0, num: rad, has_dim: false, has_pct: false, has_angle: true }
     }
 
-    fn has_unresolved_pct(self, ctx: &CalcContext) -> bool {
-        self.deferred_pct || (self.has_pct && ctx.pct_base_px.is_none())
+    #[inline]
+    fn same_domain(self, other: Self) -> bool {
+        self.has_angle == other.has_angle
+            && (self.has_dim || self.has_pct) == (other.has_dim || other.has_pct)
     }
 
-    fn try_scalar_or_px(self, ctx: &CalcContext) -> Option<f32> {
-        if self.deferred_pct {
-            return None;
-        }
-        if !self.has_dim && !self.has_pct {
-            Some(self.num)
-        } else if self.has_pct {
-            ctx.pct_base_px.map(|base| self.px + base * (self.pct * 0.01))
+    #[inline]
+    fn is_pure_pct(self) -> bool {
+        self.has_pct && !self.has_dim && !self.has_angle
+    }
+
+    fn domain_scalar(self, all_pct: bool, ctx: &CalcContext) -> f32 {
+        if all_pct {
+            self.pct
         } else {
-            Some(self.px)
+            self.as_scalar_or_px(ctx)
+        }
+    }
+
+    fn as_scalar_or_px(self, ctx: &CalcContext) -> f32 {
+        if !self.has_dim && !self.has_pct {
+            self.num
+        } else {
+            self.px + ctx.viewport_w * (self.pct * 0.01)
         }
     }
 }
 
-#[inline]
-fn try_compare_calc_pair(a: CalcPair, b: CalcPair, ctx: &CalcContext) -> Option<core::cmp::Ordering> {
-    if a.deferred_pct || b.deferred_pct {
+fn eval_stepped_pair(
+    a: CalcPair,
+    b: CalcPair,
+    ctx: &CalcContext,
+    f: impl FnOnce(f32, f32) -> f32,
+) -> Option<CalcPair> {
+    if !a.same_domain(b) {
         return None;
     }
-    if !a.has_dim && a.has_pct && !b.has_dim && b.has_pct {
-        Some(a.pct.total_cmp(&b.pct))
-    } else if !a.has_dim && !a.has_pct && !b.has_dim && !b.has_pct {
-        Some(a.num.total_cmp(&b.num))
+    let all_pct = a.is_pure_pct() && b.is_pure_pct();
+    let av = a.domain_scalar(all_pct, ctx);
+    let bv = b.domain_scalar(all_pct, ctx);
+    if bv.abs() <= f32::EPSILON {
+        return None;
+    }
+    let resolved = f(av, bv);
+    if all_pct {
+        Some(CalcPair::pct(resolved))
+    } else if a.has_dim || a.has_pct || b.has_dim || b.has_pct {
+        Some(CalcPair::px(resolved))
+    } else if a.has_angle {
+        Some(CalcPair::angle(resolved))
     } else {
-        Some(a.try_scalar_or_px(ctx)?.total_cmp(&b.try_scalar_or_px(ctx)?))
+        Some(CalcPair::scalar(resolved))
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum MathEval {
-    Resolved(CalcValue),
-    DeferredPercent,
-}
-
-pub(crate) fn eval_length_math_outcome(raw: &str, ctx: &CalcContext) -> Option<MathEval> {
+fn eval_parsed_expr(raw: &str, ctx: &CalcContext) -> Option<CalcPair> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -156,54 +169,42 @@ pub(crate) fn eval_length_math_outcome(raw: &str, ctx: &CalcContext) -> Option<M
     let mut parser = Parser { bytes: s.as_bytes(), pos: 0, ctx };
     let val = parser.parse_expr(0)?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return None;
-    }
-    if val.deferred_pct {
-        return Some(MathEval::DeferredPercent);
-    }
-    if !val.has_dim && !val.has_pct {
-        return val.num.is_finite().then_some(MathEval::Resolved(CalcValue::px(val.num)));
-    }
-    if val.has_pct && !val.has_dim && val.px == 0.0 {
-        return val.pct.is_finite().then_some(MathEval::Resolved(CalcValue::pct(val.pct)));
-    }
-    (val.px.is_finite() && val.pct.is_finite()).then_some(MathEval::Resolved(CalcValue {
-        px: val.px,
-        pct: val.pct,
-        is_pct_only: false,
-    }))
+    (parser.pos == parser.bytes.len()).then_some(val)
 }
 
 /// Evaluates `calc(...)`, `min(...)`, `max(...)`, `clamp(...)`, and CSS Values 4 math functions.
 pub fn eval_length_math(raw: &str, ctx: &CalcContext) -> Option<CalcValue> {
-    match eval_length_math_outcome(raw, ctx)? {
-        MathEval::Resolved(cv) => Some(cv),
-        MathEval::DeferredPercent => None,
-    }
-}
-
-/// Evaluates a CSS math expression against an explicit percentage reference base in pixels,
-/// returning a resolved pixel value suitable for layout-time percentage math resolution.
-pub fn eval_length_math_with_base(
-    raw: &str,
-    ctx: &CalcContext,
-    pct_base_px: f32,
-) -> Option<CalcValue> {
-    if !pct_base_px.is_finite() {
+    let val = eval_parsed_expr(raw, ctx)?;
+    if !val.has_dim && !val.has_pct {
         return None;
     }
-    let scoped = CalcContext {
-        pct_base_px: Some(pct_base_px),
-        ..*ctx
-    };
-    let cv = eval_length_math(raw, &scoped)?;
-    if cv.is_pct_only || cv.pct.abs() > f32::EPSILON {
-        let resolved_px = cv.px + pct_base_px * (cv.pct * 0.01);
-        resolved_px.is_finite().then_some(CalcValue::px(resolved_px))
-    } else {
-        Some(cv)
+    if val.has_pct && !val.has_dim && val.px == 0.0 {
+        return val.pct.is_finite().then_some(CalcValue::pct(val.pct));
     }
+    (val.px.is_finite() && val.pct.is_finite()).then_some(CalcValue {
+        px: val.px,
+        pct: val.pct,
+        is_pct_only: false,
+    })
+}
+
+/// Evaluates a CSS math expression resolving strictly to an `<angle>` in degrees.
+pub fn eval_angle_math_deg(raw: &str, ctx: &CalcContext) -> Option<f32> {
+    let val = eval_parsed_expr(raw, ctx)?;
+    if !val.has_angle || val.has_dim || val.has_pct {
+        return None;
+    }
+    let deg = val.num.to_degrees();
+    deg.is_finite().then_some(deg)
+}
+
+/// Evaluates a CSS math expression resolving strictly to a unitless scalar `<number>`.
+pub fn eval_pure_number_math(raw: &str, ctx: &CalcContext) -> Option<f32> {
+    let val = eval_parsed_expr(raw, ctx)?;
+    if val.has_dim || val.has_pct || val.has_angle {
+        return None;
+    }
+    val.num.is_finite().then_some(val.num)
 }
 
 /// Evaluates a CSS math expression to a unitless scalar number.
@@ -214,12 +215,7 @@ pub fn eval_number_math(raw: &str, ctx: &CalcContext) -> Option<f32> {
     {
         return Some(v);
     }
-    let mut parser = Parser { bytes: s.as_bytes(), pos: 0, ctx };
-    let val = parser.parse_expr(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() || val.deferred_pct {
-        return None;
-    }
+    let val = eval_parsed_expr(s, ctx)?;
     let out = if val.has_dim {
         val.px
     } else if val.has_pct {
@@ -397,6 +393,9 @@ impl<'a> Parser<'a> {
                 _ => break,
             };
             let rhs = self.parse_term(depth)?;
+            if !lhs.same_domain(rhs) {
+                return None;
+            }
             if op == b'+' {
                 lhs.px += rhs.px;
                 lhs.pct += rhs.pct;
@@ -408,7 +407,6 @@ impl<'a> Parser<'a> {
             }
             lhs.has_dim |= rhs.has_dim;
             lhs.has_pct |= rhs.has_pct;
-            lhs.deferred_pct |= rhs.deferred_pct;
         }
         Some(lhs)
     }
@@ -430,11 +428,14 @@ impl<'a> Parser<'a> {
             };
             let rhs = self.parse_factor(depth)?;
             if op == b'*' {
-                if !rhs.has_dim && !rhs.has_pct && !rhs.deferred_pct {
+                if lhs.has_angle && rhs.has_angle {
+                    return None;
+                }
+                if !rhs.has_dim && !rhs.has_pct && !rhs.has_angle {
                     lhs.px *= rhs.num;
                     lhs.pct *= rhs.num;
                     lhs.num *= rhs.num;
-                } else if !lhs.has_dim && !lhs.has_pct && !lhs.deferred_pct {
+                } else if !lhs.has_dim && !lhs.has_pct && !lhs.has_angle {
                     let s = lhs.num;
                     lhs = CalcPair {
                         px: rhs.px * s,
@@ -442,13 +443,23 @@ impl<'a> Parser<'a> {
                         num: rhs.num * s,
                         has_dim: rhs.has_dim,
                         has_pct: rhs.has_pct,
-                        deferred_pct: rhs.deferred_pct,
+                        has_angle: rhs.has_angle,
                     };
                 } else {
                     return None;
                 }
             } else {
-                if rhs.has_dim || rhs.has_pct || rhs.deferred_pct || rhs.num.abs() <= f32::EPSILON {
+                if rhs.has_dim || rhs.has_pct {
+                    return None;
+                }
+                if rhs.has_angle {
+                    if lhs.has_angle && rhs.num.abs() > f32::EPSILON {
+                        lhs = CalcPair::scalar(lhs.num / rhs.num);
+                        continue;
+                    }
+                    return None;
+                }
+                if rhs.num.abs() <= f32::EPSILON {
                     return None;
                 }
                 lhs.px /= rhs.num;
@@ -485,19 +496,21 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 return self.parse_func(ident, depth + 1);
             }
-            return if ident.eq_ignore_ascii_case("pi") {
-                Some(CalcPair::scalar(core::f32::consts::PI))
-            } else if ident.eq_ignore_ascii_case("e") {
-                Some(CalcPair::scalar(core::f32::consts::E))
-            } else if ident.eq_ignore_ascii_case("infinity") {
-                Some(CalcPair::scalar(f32::INFINITY))
-            } else if ident.eq_ignore_ascii_case("nan") {
-                Some(CalcPair::scalar(f32::NAN))
-            } else {
-                None
+            let mut lbuf = [0u8; 16];
+            return match ascii_lower_buf(ident, &mut lbuf).unwrap_or("") {
+                "pi" => Some(CalcPair::scalar(core::f32::consts::PI)),
+                "e" => Some(CalcPair::scalar(core::f32::consts::E)),
+                "infinity" => Some(CalcPair::scalar(f32::INFINITY)),
+                "nan" => Some(CalcPair::scalar(f32::NAN)),
+                _ => None,
             };
         }
-        if b == b'-' && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+        if b == b'-'
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|nb| nb.is_ascii_alphabetic() || *nb == b'(')
+        {
             self.pos += 1;
             let val = self.parse_factor(depth + 1)?;
             return Some(CalcPair {
@@ -506,7 +519,7 @@ impl<'a> Parser<'a> {
                 num: -val.num,
                 has_dim: val.has_dim,
                 has_pct: val.has_pct,
-                deferred_pct: val.deferred_pct,
+                has_angle: val.has_angle,
             });
         }
         self.parse_atom()
@@ -519,22 +532,9 @@ impl<'a> Parser<'a> {
         if name.eq_ignore_ascii_case("round") {
             return self.parse_round(depth);
         }
-        let mut inline_args = [CalcPair::scalar(0.0); 8];
-        let mut inline_len = 0usize;
-        let mut overflow_args: Option<Vec<CalcPair>> = None;
+        let mut args = Vec::new();
         loop {
-            let arg = self.parse_expr(depth)?;
-            if let Some(vec) = overflow_args.as_mut() {
-                vec.push(arg);
-            } else if inline_len < inline_args.len() {
-                inline_args[inline_len] = arg;
-                inline_len += 1;
-            } else {
-                let mut vec = Vec::with_capacity(12);
-                vec.extend_from_slice(&inline_args);
-                vec.push(arg);
-                overflow_args = Some(vec);
-            }
+            args.push(self.parse_expr(depth)?);
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b')') => {
@@ -544,109 +544,136 @@ impl<'a> Parser<'a> {
                 _ => return None,
             }
         }
-        let args: &[CalcPair] = overflow_args.as_deref().unwrap_or(&inline_args[..inline_len]);
-        let has_deferred_pct = args.iter().any(|a| a.has_unresolved_pct(self.ctx));
-
-        if name.eq_ignore_ascii_case("calc") && args.len() == 1 {
-            Some(args[0])
-        } else if (name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max")) && !args.is_empty() {
-            let want_gt = name.eq_ignore_ascii_case("max");
-            let mut best = args[0];
-            for &a in &args[1..] {
-                let Some(ord) = try_compare_calc_pair(a, best, self.ctx) else {
-                    return Some(CalcPair::deferred());
-                };
-                if (want_gt && ord.is_gt()) || (!want_gt && ord.is_lt()) {
-                    best = a;
+        let mut fbuf = [0u8; 24];
+        let low = ascii_lower_buf(name, &mut fbuf).unwrap_or("");
+        match low {
+            "calc" if args.len() == 1 => Some(args[0]),
+            "min" | "max" if !args.is_empty() => {
+                if !args.iter().all(|&a| a.same_domain(args[0])) {
+                    return None;
+                }
+                let is_min = low == "min";
+                let all_pct = args.iter().all(|a| a.is_pure_pct());
+                let mut best = args[0];
+                for &a in &args[1..] {
+                    let av = a.domain_scalar(all_pct, self.ctx);
+                    let bv = best.domain_scalar(all_pct, self.ctx);
+                    if (is_min && av < bv) || (!is_min && av > bv) {
+                        best = a;
+                    }
+                }
+                Some(best)
+            }
+            "clamp" if args.len() == 3 => {
+                let (lo, val, hi) = (args[0], args[1], args[2]);
+                if !lo.same_domain(val) || !val.same_domain(hi) {
+                    return None;
+                }
+                let all_pct = lo.is_pure_pct() && val.is_pure_pct() && hi.is_pure_pct();
+                let v_s = val.domain_scalar(all_pct, self.ctx);
+                if v_s < lo.domain_scalar(all_pct, self.ctx) {
+                    Some(lo)
+                } else if v_s > hi.domain_scalar(all_pct, self.ctx) {
+                    Some(hi)
+                } else {
+                    Some(val)
                 }
             }
-            Some(best)
-        } else if name.eq_ignore_ascii_case("clamp") && args.len() == 3 {
-            let (lo, val, hi) = (args[0], args[1], args[2]);
-            let (Some(cmp_hi), Some(cmp_lo)) = (
-                try_compare_calc_pair(val, hi, self.ctx),
-                try_compare_calc_pair(lo, hi, self.ctx),
-            ) else {
-                return Some(CalcPair::deferred());
-            };
-            let upper = if cmp_hi.is_gt() { hi } else { val };
-            let _ = cmp_lo;
-            let Some(cmp_upper_lo) = try_compare_calc_pair(upper, lo, self.ctx) else {
-                return Some(CalcPair::deferred());
-            };
-            Some(if cmp_upper_lo.is_lt() { lo } else { upper })
-        } else if name.eq_ignore_ascii_case("abs") && args.len() == 1 {
-            let a = args[0];
-            Some(CalcPair {
-                px: a.px.abs(),
-                pct: a.pct.abs(),
-                num: a.num.abs(),
-                has_dim: a.has_dim,
-                has_pct: a.has_pct,
-                deferred_pct: a.deferred_pct,
-            })
-        } else if name.eq_ignore_ascii_case("sign") && args.len() == 1 {
-            let Some(v) = args[0].try_scalar_or_px(self.ctx) else {
-                return has_deferred_pct.then(CalcPair::deferred);
-            };
-            let s = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
-            Some(CalcPair::scalar(s))
-        } else if (name.eq_ignore_ascii_case("mod") || name.eq_ignore_ascii_case("rem")) && args.len() == 2 {
-            let (a, b) = (args[0], args[1]);
-            let (Some(av), Some(bv)) = (a.try_scalar_or_px(self.ctx), b.try_scalar_or_px(self.ctx)) else {
-                return has_deferred_pct.then(CalcPair::deferred);
-            };
-            if bv.abs() <= f32::EPSILON {
-                return None;
+            "abs" if args.len() == 1 => {
+                let a = args[0];
+                Some(CalcPair {
+                    px: a.px.abs(),
+                    pct: a.pct.abs(),
+                    num: a.num.abs(),
+                    has_dim: a.has_dim,
+                    has_pct: a.has_pct,
+                    has_angle: a.has_angle,
+                })
             }
-            let r = if name.eq_ignore_ascii_case("mod") {
-                av.rem_euclid(bv.abs()) * if bv < 0.0 { -1.0 } else { 1.0 }
-            } else {
-                av % bv
-            };
-            Some(wrap_like(a, r))
-        } else if name.eq_ignore_ascii_case("sin") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.sin()))
-        } else if name.eq_ignore_ascii_case("cos") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.cos()))
-        } else if name.eq_ignore_ascii_case("tan") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.tan()))
-        } else if name.eq_ignore_ascii_case("asin") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.asin()))
-        } else if name.eq_ignore_ascii_case("acos") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.acos()))
-        } else if name.eq_ignore_ascii_case("atan") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.atan()))
-        } else if name.eq_ignore_ascii_case("atan2") && args.len() == 2 {
-            let (Some(a), Some(b)) = (args[0].try_scalar_or_px(self.ctx), args[1].try_scalar_or_px(self.ctx)) else {
-                return has_deferred_pct.then(CalcPair::deferred);
-            };
-            Some(CalcPair::scalar(a.atan2(b)))
-        } else if name.eq_ignore_ascii_case("pow") && args.len() == 2 {
-            Some(CalcPair::scalar(args[0].num.powf(args[1].num)))
-        } else if name.eq_ignore_ascii_case("sqrt") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.sqrt()))
-        } else if name.eq_ignore_ascii_case("hypot") && !args.is_empty() {
-            let mut sum_sq = 0.0f32;
-            for &a in args {
-                let Some(v) = a.try_scalar_or_px(self.ctx) else {
-                    return has_deferred_pct.then(CalcPair::deferred);
+            "sign" if args.len() == 1 => {
+                let v = args[0].domain_scalar(args[0].is_pure_pct(), self.ctx);
+                let s = if v > 0.0 {
+                    1.0
+                } else if v < 0.0 {
+                    -1.0
+                } else {
+                    0.0
                 };
-                sum_sq += v * v;
+                Some(CalcPair::scalar(s))
             }
-            Some(wrap_like(args[0], sum_sq.sqrt()))
-        } else if name.eq_ignore_ascii_case("log") && (1..=2).contains(&args.len()) {
-            let res = if args.len() == 2 { args[0].num.log(args[1].num) } else { args[0].num.ln() };
-            Some(CalcPair::scalar(res))
-        } else if name.eq_ignore_ascii_case("exp") && args.len() == 1 {
-            Some(CalcPair::scalar(args[0].num.exp()))
-        } else {
-            None
+            "mod" if args.len() == 2 => eval_stepped_pair(args[0], args[1], self.ctx, |av, bv| {
+                av.rem_euclid(bv.abs()) * if bv < 0.0 { -1.0 } else { 1.0 }
+            }),
+            "rem" if args.len() == 2 => {
+                eval_stepped_pair(args[0], args[1], self.ctx, |av, bv| av % bv)
+            }
+            "sin" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct => {
+                Some(CalcPair::scalar(args[0].num.sin()))
+            }
+            "cos" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct => {
+                Some(CalcPair::scalar(args[0].num.cos()))
+            }
+            "tan" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct => {
+                Some(CalcPair::scalar(args[0].num.tan()))
+            }
+            "asin" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+                Some(CalcPair::angle(args[0].num.asin()))
+            }
+            "acos" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+                Some(CalcPair::angle(args[0].num.acos()))
+            }
+            "atan" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+                Some(CalcPair::angle(args[0].num.atan()))
+            }
+            "atan2" if args.len() == 2 => {
+                if !args[0].same_domain(args[1]) {
+                    return None;
+                }
+                let all_pct = args[0].is_pure_pct() && args[1].is_pure_pct();
+                Some(CalcPair::angle(
+                    args[0]
+                        .domain_scalar(all_pct, self.ctx)
+                        .atan2(args[1].domain_scalar(all_pct, self.ctx)),
+                ))
+            }
+            "pow" if args.len() == 2 => Some(CalcPair::scalar(args[0].num.powf(args[1].num))),
+            "sqrt" if args.len() == 1 => Some(CalcPair::scalar(args[0].num.sqrt())),
+            "hypot" if !args.is_empty() => {
+                if !args.iter().all(|&a| a.same_domain(args[0])) {
+                    return None;
+                }
+                let all_pct = args.iter().all(|a| a.is_pure_pct());
+                let sum_sq: f32 = args
+                    .iter()
+                    .map(|a| {
+                        let v = a.domain_scalar(all_pct, self.ctx);
+                        v * v
+                    })
+                    .sum();
+                let r = sum_sq.sqrt();
+                if all_pct {
+                    Some(CalcPair::pct(r))
+                } else if args.iter().any(|a| a.has_dim || a.has_pct) {
+                    Some(CalcPair::px(r))
+                } else {
+                    Some(wrap_like(args[0], r))
+                }
+            }
+            "log" if (1..=2).contains(&args.len()) => {
+                let res = if args.len() == 2 {
+                    args[0].num.log(args[1].num)
+                } else {
+                    args[0].num.ln()
+                };
+                Some(CalcPair::scalar(res))
+            }
+            "exp" if args.len() == 1 => Some(CalcPair::scalar(args[0].num.exp())),
+            _ => None,
         }
     }
 
     fn parse_round(&mut self, depth: usize) -> Option<CalcPair> {
-        let mut strategy = 0u8;
+        let mut strategy = 0u8; // 0=nearest, 1=up, 2=down, 3=to-zero
         let saved = self.pos;
         if let Some(b) = self.peek()
             && b.is_ascii_alphabetic()
@@ -658,54 +685,39 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
             let kw = core::str::from_utf8(&self.bytes[st..self.pos]).ok()?;
-            if kw.eq_ignore_ascii_case("nearest") {
-                strategy = 0;
-            } else if kw.eq_ignore_ascii_case("up") {
-                strategy = 1;
-            } else if kw.eq_ignore_ascii_case("down") {
-                strategy = 2;
-            } else if kw.eq_ignore_ascii_case("to-zero") {
-                strategy = 3;
-            } else {
-                self.pos = saved;
+            let mut kbuf = [0u8; 16];
+            match ascii_lower_buf(kw, &mut kbuf).unwrap_or("") {
+                "nearest" => strategy = 0,
+                "up" => strategy = 1,
+                "down" => strategy = 2,
+                "to-zero" => strategy = 3,
+                _ => self.pos = saved,
             }
             if self.pos != saved && self.peek() == Some(b',') {
                 self.pos += 1;
             }
         }
         let a = self.parse_expr(depth)?;
-        let step_pair = if self.peek() == Some(b',') {
+        let b = if self.peek() == Some(b',') {
             self.pos += 1;
-            Some(self.parse_expr(depth)?)
+            self.parse_expr(depth)?
         } else {
-            None
+            CalcPair::scalar(1.0)
         };
         if self.peek() != Some(b')') {
             return None;
         }
         self.pos += 1;
-        let step = if let Some(sp) = step_pair {
-            let Some(sv) = sp.try_scalar_or_px(self.ctx) else {
-                return sp.has_unresolved_pct(self.ctx).then(CalcPair::deferred);
+        eval_stepped_pair(a, b, self.ctx, |av, step| {
+            let q = av / step;
+            let rq = match strategy {
+                0 => q.round(),
+                1 => q.ceil(),
+                2 => q.floor(),
+                _ => q.trunc(),
             };
-            sv
-        } else {
-            1.0
-        };
-        if step.abs() <= f32::EPSILON {
-            return None;
-        }
-        let Some(av) = a.try_scalar_or_px(self.ctx) else {
-            return a.has_unresolved_pct(self.ctx).then(CalcPair::deferred);
-        };
-        let q = av / step;
-        let rq = match strategy {
-            0 => q.round(),
-            1 => q.ceil(),
-            2 => q.floor(),
-            _ => q.trunc(),
-        };
-        Some(wrap_like(a, rq * step))
+            rq * step
+        })
     }
 
     fn parse_atom(&mut self) -> Option<CalcPair> {
@@ -759,19 +771,13 @@ impl<'a> Parser<'a> {
         if unit.is_empty() {
             return Some(CalcPair::scalar(num));
         }
-        let angle = if unit.eq_ignore_ascii_case("deg") {
-            Some(num.to_radians())
-        } else if unit.eq_ignore_ascii_case("rad") {
-            Some(num)
-        } else if unit.eq_ignore_ascii_case("turn") {
-            Some(num * core::f32::consts::TAU)
-        } else if unit.eq_ignore_ascii_case("grad") {
-            Some((num * GRAD_TO_DEG).to_radians())
-        } else {
-            None
-        };
-        if let Some(rad) = angle {
-            return Some(CalcPair::scalar(rad));
+        let mut ubuf = [0u8; 8];
+        match ascii_lower_buf(unit, &mut ubuf).unwrap_or("") {
+            "deg" => return Some(CalcPair::angle(num.to_radians())),
+            "rad" => return Some(CalcPair::angle(num)),
+            "turn" => return Some(CalcPair::angle(num * core::f32::consts::TAU)),
+            "grad" => return Some(CalcPair::angle((num * 0.9).to_radians())),
+            _ => {}
         }
         let px = convert_length_unit(num, unit, self.ctx)?;
         Some(CalcPair::px(px))
@@ -779,8 +785,12 @@ impl<'a> Parser<'a> {
 }
 
 fn wrap_like(template: CalcPair, resolved: f32) -> CalcPair {
-    if template.has_dim || template.has_pct {
+    if template.has_dim {
         CalcPair::px(resolved)
+    } else if template.has_pct {
+        CalcPair::pct(resolved)
+    } else if template.has_angle {
+        CalcPair::angle(resolved)
     } else {
         CalcPair::scalar(resolved)
     }

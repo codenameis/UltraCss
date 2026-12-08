@@ -1,4 +1,4 @@
-use crate::arena::{HANDLE_ID_MAX, StyleArena};
+use crate::arena::StyleArena;
 use crate::invalidation_map::{
     INV_DESC_ALL_MASK, INV_DESC_ATTR, INV_HAS_ANCESTOR, INV_HAS_ANCESTOR_PREV_ALL,
     INV_HAS_ANCESTOR_PREV_NEXT, INV_HAS_PREV_ALL, INV_HAS_PREV_NEXT, INV_SIB_NEXT_ALL_MASK,
@@ -19,8 +19,8 @@ pub enum DomMutation {
     AttrChanged { node: usize, attr_atom: u32 },
     AttrDelta { node: usize, attr_atom: u32 },
     IdChanged { node: usize, id_atom: u32 },
-    PseudoChanged { node: usize, flipped_mask: u16 },
-    PseudoDelta { node: usize, old_mask: u16, new_mask: u16 },
+    PseudoChanged { node: usize, flipped_mask: u32 },
+    PseudoDelta { node: usize, old_mask: u32, new_mask: u32 },
     InlineStyleChanged { node: usize },
     InlineStyle { node: usize },
     CustomVarOnly { node: usize },
@@ -123,16 +123,16 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
             DomMutation::InlineStyleChanged { node }
             | DomMutation::InlineStyle { node }
             | DomMutation::CustomVarOnly { node } => {
-                if let Some(elem) = get_elem(node) {
-                    push_unique_epoch(node, visited_epoch, epoch, dirty_out);
-                    if matches!(mut_ev, DomMutation::CustomVarOnly { .. }) {
-                        enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
-                    }
+                push_unique_epoch(node, visited_epoch, epoch, dirty_out);
+                if matches!(mut_ev, DomMutation::CustomVarOnly { .. })
+                    && let Some(elem) = get_elem(node)
+                {
+                    enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
                 }
             }
             DomMutation::Children { parent } => {
+                push_unique_epoch(parent, visited_epoch, epoch, dirty_out);
                 if let Some(elem) = get_elem(parent) {
-                    push_unique_epoch(parent, visited_epoch, epoch, dirty_out);
                     enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
                     if inv.has_any_has_ancestor {
                         enqueue_ancestors(elem, visited_epoch, epoch, dirty_out);
@@ -158,8 +158,8 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                 }
             }
             DomMutation::TreeStructureChanged { node } => {
+                push_unique_epoch(node, visited_epoch, epoch, dirty_out);
                 if let Some(elem) = get_elem(node) {
-                    push_unique_epoch(node, visited_epoch, epoch, dirty_out);
                     enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
                     enqueue_next_siblings(elem, true, true, visited_epoch, epoch, dirty_out);
                     enqueue_prev_siblings(elem, true, visited_epoch, epoch, dirty_out);
@@ -181,7 +181,7 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
 
 fn apply_pseudo_mutation<'a, E, F>(
     node: usize,
-    flipped_mask: u16,
+    flipped_mask: u32,
     inv: &InvalidationMap,
     get_elem: &F,
     visited_epoch: &mut Vec<u32>,
@@ -191,42 +191,41 @@ fn apply_pseudo_mutation<'a, E, F>(
     E: ElementView<'a>,
     F: Fn(usize) -> Option<E>,
 {
-    let Some(elem) = get_elem(node) else {
-        return;
-    };
     push_unique_epoch(node, visited_epoch, epoch, dirty_out);
-    if (flipped_mask & inv.descendant_pseudos) != 0 {
-        enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
-    }
-    let sib_subseq = (flipped_mask & inv.sibling_subseq_pseudos) != 0;
-    let sib_subseq_desc = (flipped_mask & inv.sibling_subseq_desc_pseudos) != 0;
-    let sib_next = (flipped_mask & inv.sibling_next_pseudos) != 0;
-    let sib_next_desc = (flipped_mask & inv.sibling_next_desc_pseudos) != 0;
-    if sib_subseq {
-        enqueue_next_siblings(elem, true, sib_subseq_desc, visited_epoch, epoch, dirty_out);
-    } else if sib_next {
-        enqueue_next_siblings(elem, false, sib_next_desc, visited_epoch, epoch, dirty_out);
-    }
-    if !sib_subseq_desc && sib_next_desc && let Some(ns) = elem.next_sibling() {
-        enqueue_subtree(ns, visited_epoch, epoch, dirty_out);
-    }
-    if (flipped_mask & inv.has_pseudos) != 0 {
-        if inv.has_any_has_prev_all {
-            enqueue_prev_siblings(elem, true, visited_epoch, epoch, dirty_out);
-        } else if inv.has_any_has_prev_next {
-            enqueue_prev_siblings(elem, false, visited_epoch, epoch, dirty_out);
+    if let Some(elem) = get_elem(node) {
+        if (flipped_mask & inv.descendant_pseudos) != 0 {
+            enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
         }
-        if inv.has_any_has_ancestor {
-            enqueue_ancestors(elem, visited_epoch, epoch, dirty_out);
+        let sib_subseq = (flipped_mask & inv.sibling_subseq_pseudos) != 0;
+        let sib_subseq_desc = (flipped_mask & inv.sibling_subseq_desc_pseudos) != 0;
+        let sib_next = (flipped_mask & inv.sibling_next_pseudos) != 0;
+        let sib_next_desc = (flipped_mask & inv.sibling_next_desc_pseudos) != 0;
+        if sib_subseq {
+            enqueue_next_siblings(elem, true, sib_subseq_desc, visited_epoch, epoch, dirty_out);
+        } else if sib_next {
+            enqueue_next_siblings(elem, false, sib_next_desc, visited_epoch, epoch, dirty_out);
         }
-        if inv.has_any_has_ancestor_prev_all || inv.has_any_has_ancestor_prev_next {
-            enqueue_ancestor_prev_siblings(
-                elem,
-                inv.has_any_has_ancestor_prev_all,
-                visited_epoch,
-                epoch,
-                dirty_out,
-            );
+        if !sib_subseq_desc && sib_next_desc && let Some(ns) = elem.next_sibling() {
+            enqueue_subtree(ns, visited_epoch, epoch, dirty_out);
+        }
+        if (flipped_mask & inv.has_pseudos) != 0 {
+            if inv.has_any_has_prev_all {
+                enqueue_prev_siblings(elem, true, visited_epoch, epoch, dirty_out);
+            } else if inv.has_any_has_prev_next {
+                enqueue_prev_siblings(elem, false, visited_epoch, epoch, dirty_out);
+            }
+            if inv.has_any_has_ancestor {
+                enqueue_ancestors(elem, visited_epoch, epoch, dirty_out);
+            }
+            if inv.has_any_has_ancestor_prev_all || inv.has_any_has_ancestor_prev_next {
+                enqueue_ancestor_prev_siblings(
+                    elem,
+                    inv.has_any_has_ancestor_prev_all,
+                    visited_epoch,
+                    epoch,
+                    dirty_out,
+                );
+            }
         }
     }
 }
@@ -264,11 +263,11 @@ pub(crate) fn collect_dirty_closure_with_scratch<'a, E, F>(
     let inv = sheet.invalidation();
 
     for &seed in seeds {
+        push_unique_epoch(seed, epoch_marks, epoch, dirty_out);
         let Some((elem, _)) = get_elem(seed) else {
             continue;
         };
-        push_unique_epoch(seed, epoch_marks, epoch, dirty_out);
-        let old_pseudo = arena.handles.get(seed).map_or(0, |h| h.pseudo_state());
+        let old_pseudo = arena.node_pseudo_state(seed);
         let flipped_pseudo = old_pseudo ^ elem.pseudo_state().0;
 
         let need_desc = if flipped_pseudo != 0 {
@@ -344,13 +343,13 @@ fn apply_atom_mutation<'a, E: ElementView<'a>, F: Fn(usize) -> Option<E>>(
     epoch: u32,
     dirty_out: &mut Vec<usize>,
 ) {
-    let Some(elem) = get_elem(node) else {
-        return;
-    };
     push_unique_epoch(node, epoch_marks, epoch, dirty_out);
     if flags == 0 && !descendant_universal {
         return;
     }
+    let Some(elem) = get_elem(node) else {
+        return;
+    };
     if (flags & INV_DESC_ALL_MASK) != 0 || descendant_universal {
         enqueue_subtree(elem, epoch_marks, epoch, dirty_out);
     }
@@ -383,7 +382,7 @@ fn apply_atom_mutation<'a, E: ElementView<'a>, F: Fn(usize) -> Option<E>>(
     }
 }
 
-pub(crate) fn next_epoch(marks: &mut Vec<u32>) -> u32 {
+fn next_epoch(marks: &mut Vec<u32>) -> u32 {
     if marks.is_empty() {
         marks.push(0);
     }
@@ -397,11 +396,8 @@ pub(crate) fn next_epoch(marks: &mut Vec<u32>) -> u32 {
 }
 
 #[inline]
-pub(crate) fn push_unique_epoch(nid: usize, marks: &mut Vec<u32>, epoch: u32, dirty_out: &mut Vec<usize>) {
-    if nid > HANDLE_ID_MAX as usize {
-        return;
-    }
-    let slot = nid + 1;
+fn push_unique_epoch(nid: usize, marks: &mut Vec<u32>, epoch: u32, dirty_out: &mut Vec<usize>) {
+    let slot = nid.saturating_add(1);
     if slot >= marks.len() {
         marks.resize(slot + 1, 0);
     }

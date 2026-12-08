@@ -4,6 +4,7 @@ use crate::registry::{
     PROP_BACKGROUND_COLOR, PROP_COLOR, PROP_CONTAINER_NAME, PROP_CONTAINER_TYPE, PROP_FONT_SIZE,
     PropertyId, descriptor, keyword_str,
 };
+use crate::selector::PseudoElement;
 use crate::values::{ComputedValue, ShadowLayer};
 
 use super::cold::{ColdInherited, CustomVarPair};
@@ -110,6 +111,7 @@ pub struct ComputedStyleRef<'a> {
     pub(crate) inherited_id: u32,
     pub(crate) non_inherited_id: u32,
     pub(crate) handle: NodeStyleHandle,
+    pub(crate) pseudo_state_hi: u16,
 }
 
 impl<'a> ComputedStyleRef<'a> {
@@ -136,6 +138,11 @@ impl<'a> ComputedStyleRef<'a> {
     #[inline]
     pub const fn pseudo_state(self) -> u16 {
         self.handle.pseudo_state()
+    }
+
+    #[inline]
+    pub fn pseudo_state_u32(self) -> u32 {
+        (u32::from(self.pseudo_state_hi) << 16) | u32::from(self.handle.pseudo_state())
     }
 
     #[inline]
@@ -296,30 +303,27 @@ impl<'a> ComputedStyleRef<'a> {
     }
 
     #[inline]
-    pub fn before(self) -> Option<ComputedStyleRef<'a>> {
+    pub fn pseudo_style(self, pseudo: PseudoElement) -> Option<ComputedStyleRef<'a>> {
         let nid = self.node_id?;
-        let (bi, bni) = self.arena.pseudo_style(true, nid as u32)?;
-        let handle = self.handle.with_ids(bi, bni).ok()?;
+        let (pi, pni) = self.arena.pseudo_style(pseudo, nid as u32)?;
+        let handle = self.handle.with_ids(pi, pni).ok()?;
         Some(ComputedStyleRef {
             arena: self.arena,
             node_id: None,
-            inherited_id: bi,
-            non_inherited_id: bni,
+            inherited_id: pi,
+            non_inherited_id: pni,
             handle,
+            pseudo_state_hi: self.pseudo_state_hi,
         })
     }
 
     #[inline]
+    pub fn before(self) -> Option<ComputedStyleRef<'a>> {
+        self.pseudo_style(PseudoElement::Before)
+    }
+
+    #[inline]
     pub fn after(self) -> Option<ComputedStyleRef<'a>> {
-        let nid = self.node_id?;
-        let (ai, ani) = self.arena.pseudo_style(false, nid as u32)?;
-        let handle = self.handle.with_ids(ai, ani).ok()?;
-        Some(ComputedStyleRef {
-            arena: self.arena,
-            node_id: None,
-            inherited_id: ai,
-            non_inherited_id: ani,
-            handle,
-        })
+        self.pseudo_style(PseudoElement::After)
     }
 }

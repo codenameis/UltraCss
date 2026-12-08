@@ -1,4 +1,4 @@
-use crate::arena::index::{BucketIndex, hash_bytes};
+use crate::hash_index::{BucketIndex, hash_bytes};
 
 /// Layer order reserved for unlayered declarations within an origin (`13` bits max).
 pub const UNLAYERED_LAYER: u16 = 0x1FFF;
@@ -57,12 +57,42 @@ pub const fn pack_cascade_key(
     pack_cascade_key_with_origin(important, CascadeOrigin::Author, layer_order, specificity, source_order)
 }
 
+/// Number of generated pseudo-element slots tracked in [`StyleArena`] and [`Stylesheet`].
+pub const PSEUDO_ELEMENT_SLOTS: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PseudoElement {
     None = 0,
     Before = 1,
     After = 2,
+    Placeholder = 3,
+    Selection = 4,
+    Backdrop = 5,
+}
+
+impl PseudoElement {
+    /// All generated / styled pseudo-element kinds in canonical slot order.
+    pub const ALL_GENERATED: [Self; PSEUDO_ELEMENT_SLOTS] = [
+        Self::Before,
+        Self::After,
+        Self::Placeholder,
+        Self::Selection,
+        Self::Backdrop,
+    ];
+
+    /// Maps a generated pseudo-element kind to its dense `0..5` array slot.
+    #[inline(always)]
+    pub const fn slot_index(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::Before => Some(0),
+            Self::After => Some(1),
+            Self::Placeholder => Some(2),
+            Self::Selection => Some(3),
+            Self::Backdrop => Some(4),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -146,7 +176,8 @@ pub(crate) enum OpTag {
     Is = 24,
     Where = 25,
     Not = 26,
-    Unsupported = 27,
+    Scope = 27,
+    Unsupported = 28,
 }
 
 impl OpTag {
@@ -180,6 +211,7 @@ impl OpTag {
             24 => Self::Is,
             25 => Self::Where,
             26 => Self::Not,
+            27 => Self::Scope,
             _ => Self::Unsupported,
         }
     }
@@ -207,7 +239,7 @@ pub enum SimpleOp<'a> {
         value: &'a str,
         case_insensitive: bool,
     },
-    PseudoFlag(u16),
+    PseudoFlag(u32),
     Root,
     Empty,
     FirstChild,
@@ -229,6 +261,7 @@ pub enum SimpleOp<'a> {
     Is(&'a [Selector]),
     Where(&'a [Selector]),
     Not(&'a [Selector]),
+    Scope,
     Unsupported,
 }
 
@@ -357,7 +390,7 @@ impl SelectorPool {
                 value: self.get_str(words[pos + 2]),
                 case_insensitive: payload16 != 0,
             },
-            OpTag::PseudoFlag => SimpleOp::PseudoFlag(payload16),
+            OpTag::PseudoFlag => SimpleOp::PseudoFlag(1u32 << (flags & 31)),
             OpTag::Root => SimpleOp::Root,
             OpTag::Empty => SimpleOp::Empty,
             OpTag::FirstChild => SimpleOp::FirstChild,
@@ -387,6 +420,7 @@ impl SelectorPool {
             OpTag::Is => SimpleOp::Is(self.sub_list(words[pos + 1])),
             OpTag::Where => SimpleOp::Where(self.sub_list(words[pos + 1])),
             OpTag::Not => SimpleOp::Not(self.sub_list(words[pos + 1])),
+            OpTag::Scope => SimpleOp::Scope,
             OpTag::Unsupported => SimpleOp::Unsupported,
         };
         Some((op, step))
