@@ -3,7 +3,7 @@ use crate::parser::ContainerRule;
 use crate::values::{split_number_unit, split_top_level_comma};
 
 use super::container::{
-    ContainerCtx, resolve_physical_and_logical_dims, sanitize_container_dim, split_top_level_keyword,
+    ContainerCtx, sanitize_container_dim, split_top_level_keyword,
     strip_leading_kw, strip_outer_parens, eval_container_query,
 };
 
@@ -219,14 +219,11 @@ fn sample_ctx(axis: AxisKind, sample: Option<f32>) -> ContainerCtx {
             height: sample,
         },
     };
-    let mut ctx = ContainerCtx {
+    ContainerCtx {
         size: Some(sz),
         is_vertical: false,
         calc: CalcContext::default(),
-    };
-    let _ = resolve_physical_and_logical_dims(&ctx);
-    ctx.calc = CalcContext::default();
-    ctx
+    }
 }
 
 fn extract_single_axis(

@@ -6,7 +6,8 @@ mod validators;
 
 use crate::bytecode::{DeclarationPool, RelLengthUnit, ValueTag};
 use crate::calc::{
-    CalcContext, convert_length_unit, eval_length_math, eval_number_math, resolve_rel_length_unit,
+    CalcContext, MathEval, convert_length_unit, eval_length_math_outcome, eval_number_math,
+    resolve_rel_length_unit,
 };
 use crate::color::{
     CssColor, Rgba8, parse_css_color, parse_css_color_with_current, uses_current_color,
@@ -23,7 +24,10 @@ pub use grammar_parse::{
     split_number_unit, split_top_level_ws,
 };
 pub use serialize::serialize_computed_value;
-pub(crate) use grammar_parse::split_top_level_comma;
+pub(crate) use grammar_parse::{
+    for_each_top_level_comma, for_each_top_level_ws, parse_shadow_layers_with_current_into,
+    split_top_level_comma,
+};
 pub(crate) use serialize::serialize_computed_value_with_shadows;
 
 const INLINE_PX_HALF_SCALE: f32 = 0.5;
@@ -121,41 +125,81 @@ pub(crate) fn contains_var_call(s: &str) -> bool {
     false
 }
 
-/// Parses CSS Fonts Level 4 `font-family` list normalizing unquoted multi-word (including non-ASCII)
-/// family names while preserving quoted string contents.
-pub(crate) fn parse_font_family_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in split_top_level_comma(raw) {
+pub(crate) fn parse_font_family_list_into_spans(
+    raw: &str,
+    buf: &mut String,
+    spans_out: &mut [(usize, usize); 32],
+) -> usize {
+    buf.clear();
+    let mut count = 0usize;
+    let _ = for_each_top_level_comma(raw, |item| {
+        if count >= spans_out.len() {
+            return false;
+        }
         let trimmed = item.trim();
         if trimmed.is_empty() {
-            continue;
+            return true;
         }
         let bytes = trimmed.as_bytes();
         if bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[0] == bytes[bytes.len() - 1] {
             let unquoted = trimmed.get(1..bytes.len() - 1).unwrap_or("");
             if !unquoted.is_empty() {
-                out.push(unquoted.to_owned());
+                let start = buf.len();
+                buf.push_str(unquoted);
+                spans_out[count] = (start, buf.len());
+                count += 1;
             }
-            continue;
+            return true;
         }
-        let parts = split_top_level_ws(trimmed);
-        if parts.is_empty() {
-            continue;
+        let start = buf.len();
+        let mut word_cnt = 0usize;
+        let _ = for_each_top_level_ws(trimmed, |part| {
+            if word_cnt > 0 {
+                buf.push(' ');
+            }
+            buf.push_str(part);
+            word_cnt += 1;
+            true
+        });
+        if word_cnt == 0 {
+            return true;
         }
-        if parts.len() == 1 {
-            let low = parts[0].to_ascii_lowercase();
-            let normalized = match low.as_str() {
-                "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
-                | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji"
-                | "math" | "fangsong" => low,
-                _ => parts[0].to_owned(),
-            };
-            out.push(normalized);
-        } else {
-            out.push(parts.join(" "));
+        if word_cnt == 1 {
+            let single = buf.get(start..).unwrap_or("");
+            if single.eq_ignore_ascii_case("serif")
+                || single.eq_ignore_ascii_case("sans-serif")
+                || single.eq_ignore_ascii_case("monospace")
+                || single.eq_ignore_ascii_case("cursive")
+                || single.eq_ignore_ascii_case("fantasy")
+                || single.eq_ignore_ascii_case("system-ui")
+                || single.eq_ignore_ascii_case("ui-serif")
+                || single.eq_ignore_ascii_case("ui-sans-serif")
+                || single.eq_ignore_ascii_case("ui-monospace")
+                || single.eq_ignore_ascii_case("ui-rounded")
+                || single.eq_ignore_ascii_case("emoji")
+                || single.eq_ignore_ascii_case("math")
+                || single.eq_ignore_ascii_case("fangsong")
+            {
+                buf[start..].make_ascii_lowercase();
+            }
         }
-    }
-    out
+        spans_out[count] = (start, buf.len());
+        count += 1;
+        true
+    });
+    count
+}
+
+/// Parses CSS Fonts Level 4 `font-family` list normalizing unquoted multi-word (including non-ASCII)
+/// family names while preserving quoted string contents.
+pub(crate) fn parse_font_family_list(raw: &str) -> Vec<String> {
+    let mut buf = String::with_capacity(raw.len());
+    let mut spans = [(0usize, 0usize); 32];
+    let cnt = parse_font_family_list_into_spans(raw, &mut buf, &mut spans);
+    spans[..cnt]
+        .iter()
+        .map(|&(s, e)| buf[s..e].to_owned())
+        .collect()
 }
 
 pub(crate) fn parse_css_wide_code(val: &str) -> Option<u16> {
@@ -254,7 +298,7 @@ fn encode_literal_to_pool(
                     pool.push_linear_calc(pid, important, lc);
                     return Ok(());
                 }
-                if eval_length_math(v, &CalcContext::default()).is_some() {
+                if eval_length_math_outcome(v, &CalcContext::default()).is_some() {
                     pool.push_text_ref(pid, important, ValueTag::RawSlice, v);
                     return Ok(());
                 }
@@ -395,7 +439,11 @@ fn parse_computed_value_with_trust(
         | GrammarId::LineHeight => {
             if let Some((num, unit)) = split_number_unit(v) {
                 if unit == "%" {
-                    return Some(ComputedValue::Percentage(num));
+                    return Some(resolve_computed_pct_if_known(
+                        grammar,
+                        ComputedValue::Percentage(num),
+                        ctx,
+                    ));
                 }
                 if unit.is_empty() && matches!(grammar, GrammarId::LineHeight) {
                     return Some(ComputedValue::Number(num));
@@ -405,21 +453,32 @@ fn parse_computed_value_with_trust(
                 }
             }
             if grammar_parse::contains_math_fn(v)
-                && let Some(cv) = eval_length_math(v, ctx)
+                && let Some(outcome) = eval_length_math_outcome(v, ctx)
             {
-                if cv.is_pct_only {
-                    return Some(ComputedValue::Percentage(cv.pct));
-                }
-                if cv.pct.abs() <= f32::EPSILON {
-                    return Some(ComputedValue::LengthPx(cv.px));
-                }
-                return Some(ComputedValue::LengthPct {
-                    px: cv.px,
-                    pct: cv.pct,
+                return Some(match outcome {
+                    MathEval::Resolved(cv) => {
+                        let out = if cv.is_pct_only {
+                            ComputedValue::Percentage(cv.pct)
+                        } else if cv.pct.abs() <= f32::EPSILON {
+                            ComputedValue::LengthPx(cv.px)
+                        } else {
+                            ComputedValue::LengthPct {
+                                px: cv.px,
+                                pct: cv.pct,
+                            }
+                        };
+                        resolve_computed_pct_if_known(grammar, out, ctx)
+                    }
+                    MathEval::DeferredPercent => ComputedValue::InternedText(text_intern(v)),
                 });
             }
             if matches!(grammar, GrammarId::CornerRadius) && grammar_parse::is_valid_corner_radius(v) {
-                let first = split_top_level_ws(v).into_iter().next()?;
+                let mut first = None;
+                let _ = grammar_parse::for_each_top_level_ws(v, |tok| {
+                    first = Some(tok);
+                    false
+                });
+                let first = first?;
                 if let Some((num, unit)) = split_number_unit(first) {
                     if unit == "%" {
                         return Some(ComputedValue::Percentage(num));
@@ -523,7 +582,11 @@ pub fn eval_bytecode_to_computed(
             let px = resolve_rel_length_unit(num, RelLengthUnit::from_u16(payload), ctx)?;
             Some(ComputedValue::LengthPx(px))
         }
-        ValueTag::Percentage => Some(ComputedValue::Percentage(f32::from_bits(*extra.first()?))),
+        ValueTag::Percentage => Some(resolve_computed_pct_if_known(
+            GrammarId::from_u8(desc.grammar_id),
+            ComputedValue::Percentage(f32::from_bits(*extra.first()?)),
+            ctx,
+        )),
         ValueTag::Number => Some(ComputedValue::Number(f32::from_bits(*extra.first()?))),
         ValueTag::Integer => Some(ComputedValue::Integer(*extra.first()? as i32)),
         ValueTag::ColorRgba => Some(ComputedValue::Color(CssColor::Rgba(Rgba8(*extra.first()?)))),
@@ -544,16 +607,21 @@ pub fn eval_bytecode_to_computed(
         ValueTag::LinearCalc => {
             let idx = *extra.first()?;
             let cv = decl_pool.linear_calc(idx)?.eval(ctx);
-            if cv.is_pct_only {
-                Some(ComputedValue::Percentage(cv.pct))
+            let out = if cv.is_pct_only {
+                ComputedValue::Percentage(cv.pct)
             } else if cv.pct.abs() <= f32::EPSILON {
-                Some(ComputedValue::LengthPx(cv.px))
+                ComputedValue::LengthPx(cv.px)
             } else {
-                Some(ComputedValue::LengthPct {
+                ComputedValue::LengthPct {
                     px: cv.px,
                     pct: cv.pct,
-                })
-            }
+                }
+            };
+            Some(resolve_computed_pct_if_known(
+                GrammarId::from_u8(desc.grammar_id),
+                out,
+                ctx,
+            ))
         }
         ValueTag::RawSlice => {
             let off = *extra.first()?;
@@ -562,4 +630,26 @@ pub fn eval_bytecode_to_computed(
         }
         ValueTag::CssWide | ValueTag::VarSlice => None,
     }
+}
+
+#[inline]
+fn resolve_computed_pct_if_known(
+    grammar: GrammarId,
+    cv: ComputedValue,
+    ctx: &CalcContext,
+) -> ComputedValue {
+    if matches!(grammar, GrammarId::FontSize | GrammarId::LineHeight)
+        && let Some(base) = ctx.pct_base_px
+    {
+        match cv {
+            ComputedValue::Percentage(pct) => {
+                return ComputedValue::LengthPx(base * (pct * 0.01));
+            }
+            ComputedValue::LengthPct { px, pct } => {
+                return ComputedValue::LengthPx(px + base * (pct * 0.01));
+            }
+            _ => {}
+        }
+    }
+    cv
 }

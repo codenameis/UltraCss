@@ -13,11 +13,11 @@ use self::container::ContainerCtx;
 use crate::arena::{ColdInherited, CustomVarPair};
 use crate::bytecode::DeclarationPool;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
-use crate::parser::CustomDecl;
+use crate::parser::{CustomDecl, InlineCustomSpan};
 use crate::registry::PropertyId;
 use crate::selector::CascadeOrigin;
 use crate::tokenizer::Token;
-use crate::values::ComputedValue;
+use crate::values::{ComputedValue, ShadowLayer};
 
 use ancestor_chain::{AncestorChainTable, SharingCache};
 
@@ -68,6 +68,7 @@ pub struct RestyleSummary {
     pub layout_damage: bool,
     pub composite_only: bool,
     pub container_reruns: usize,
+    pub compaction_recommended: bool,
 }
 
 /// Statistics gathered across cascade runs for performance telemetry.
@@ -124,14 +125,17 @@ pub struct CascadeScratch {
     pub(crate) custom_history: Vec<(u32, CascadeOrigin, u16, bool, Option<u32>)>,
     pub(crate) inline_pool: DeclarationPool,
     pub(crate) inline_customs: Vec<CustomDecl>,
-    pub(crate) inline_named_raw: Vec<(String, String, bool)>,
-    pub(crate) inline_named_resolved: Vec<(String, String)>,
+    pub(crate) inline_named_raw: Vec<InlineCustomSpan>,
     pub(crate) inline_toks: Vec<Token>,
+    pub(crate) shadow_scratch: Vec<ShadowLayer>,
+    pub(crate) font_fam_scratch: String,
     pub(crate) reverts: Vec<(u16, RevertScope)>,
     pub(crate) dirty_seed_scratch: Vec<usize>,
     pub(crate) invalidation_epoch_marks: Vec<u32>,
     pub(crate) restyle_epoch_marks: Vec<u32>,
     pub(crate) restyle_epoch: u32,
+    pub(crate) restyle_buf_slots: Vec<(u32, u32)>,
+    pub(crate) restyle_buf_epoch: u32,
     pub(crate) topo_chain: Vec<usize>,
     pub(crate) depth_buckets: [Vec<usize>; MAX_INVALIDATION_DEPTH],
     pub(crate) overflow_depth_buf: Vec<(usize, usize)>,
@@ -168,13 +172,16 @@ impl CascadeScratch {
             inline_pool: DeclarationPool::new(),
             inline_customs: Vec::new(),
             inline_named_raw: Vec::new(),
-            inline_named_resolved: Vec::new(),
             inline_toks: Vec::new(),
+            shadow_scratch: Vec::with_capacity(4),
+            font_fam_scratch: String::with_capacity(128),
             reverts: Vec::new(),
             dirty_seed_scratch: Vec::new(),
             invalidation_epoch_marks: Vec::new(),
             restyle_epoch_marks: Vec::new(),
             restyle_epoch: 0,
+            restyle_buf_slots: Vec::new(),
+            restyle_buf_epoch: 0,
             topo_chain: Vec::with_capacity(64),
             depth_buckets: [EMPTY_BUCKET; MAX_INVALIDATION_DEPTH],
             overflow_depth_buf: Vec::new(),
@@ -202,12 +209,19 @@ impl CascadeScratch {
         self.inline_pool.clear();
         self.inline_customs.clear();
         self.inline_named_raw.clear();
-        self.inline_named_resolved.clear();
     }
 
     pub(crate) fn clear_depth_buckets(&mut self) {
         for b in &mut self.depth_buckets {
             b.clear();
+        }
+    }
+
+    pub(crate) fn begin_restyle_buffer(&mut self, buf: &mut RestyleBuffer) {
+        buf.clear();
+        self.restyle_buf_epoch = self.restyle_buf_epoch.wrapping_add(1).max(1);
+        if self.restyle_buf_epoch == 1 {
+            self.restyle_buf_slots.fill((0, 0));
         }
     }
 }

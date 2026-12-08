@@ -1,4 +1,5 @@
 use crate::registry::{HOT_INH_SCALAR_COUNT, HOT_NON_INH_SCALAR_COUNT};
+use crate::var_eval::INLINE_CUSTOM_NAME_BIT;
 
 use super::cold::{
     ColdInhTag, CustomEnvSpan, CustomVarPair, RuleTreeNode, copy_cold_items_remapped,
@@ -6,7 +7,9 @@ use super::cold::{
     mark_cold_item_refs, remap_cold_pool_ref,
 };
 use super::handle::{HANDLE_ID_MAX, NodeStyleHandle, RULE_NODE_UNSHARED};
-use super::hot::{KIND_LENGTH_PCT, get_scalar_kind, hash_hot_inh, hash_hot_non_inh};
+use super::hot::{
+    KIND_INTERNED_TEXT, KIND_LENGTH_PCT, get_scalar_kind, hash_hot_inh, hash_hot_non_inh,
+};
 use super::index::{BucketIndex, hash_bytes, hash_u64_pair, hash_u32_slice};
 use super::mod_arena::{StyleArena, hash_rule_node_key};
 
@@ -90,11 +93,32 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
         if let Some(b) = str_live.get_mut(rec.effective_lang_str_id as usize) {
             *b = true;
         }
+        for slot in 0..HOT_INH_SCALAR_COUNT {
+            if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_INTERNED_TEXT
+                && let Some(b) = str_live.get_mut(rec.scalars[slot] as usize)
+            {
+                *b = true;
+            }
+        }
+    }
+    for rec in &new_hot_non_inh {
+        for slot in 0..HOT_NON_INH_SCALAR_COUNT {
+            if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_INTERNED_TEXT
+                && let Some(b) = str_live.get_mut(rec.scalars[slot] as usize)
+            {
+                *b = true;
+            }
+        }
     }
 
     for (cid, &live) in cenv_live.iter().enumerate() {
         if live {
             for pair in arena.custom_env_slice(cid as u32) {
+                if (pair.name_atom & INLINE_CUSTOM_NAME_BIT) != 0
+                    && let Some(b) = str_live.get_mut((pair.name_atom & !INLINE_CUSTOM_NAME_BIT) as usize)
+                {
+                    *b = true;
+                }
                 if let Some(b) = str_live.get_mut(pair.text_id as usize) {
                     *b = true;
                 }
@@ -247,9 +271,16 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
         }
         let start = new_custom_vars.len() as u32;
         for pair in arena.custom_env_slice(old_id as u32) {
+            let mapped_name = if (pair.name_atom & INLINE_CUSTOM_NAME_BIT) != 0 {
+                let raw_sid = (pair.name_atom & !INLINE_CUSTOM_NAME_BIT) as usize;
+                let remapped = str_remap.get(raw_sid).copied().unwrap_or(0);
+                INLINE_CUSTOM_NAME_BIT | if remapped == u32::MAX { 0 } else { remapped }
+            } else {
+                pair.name_atom
+            };
             let mapped_tid = str_remap.get(pair.text_id as usize).copied().unwrap_or(0);
             new_custom_vars.push(CustomVarPair {
-                name_atom: pair.name_atom,
+                name_atom: mapped_name,
                 text_id: if mapped_tid == u32::MAX { 0 } else { mapped_tid },
             });
         }
@@ -328,8 +359,12 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
 
     for rec in &mut new_hot_inh {
         for slot in 0..HOT_INH_SCALAR_COUNT {
-            if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_LENGTH_PCT {
+            let kind = get_scalar_kind(&rec.scalar_kinds, slot);
+            if kind == KIND_LENGTH_PCT {
                 let mapped = lp_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
+                rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
+            } else if kind == KIND_INTERNED_TEXT {
+                let mapped = str_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
                 rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
             }
         }
@@ -355,8 +390,12 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
     }
     for rec in &mut new_hot_non_inh {
         for slot in 0..HOT_NON_INH_SCALAR_COUNT {
-            if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_LENGTH_PCT {
+            let kind = get_scalar_kind(&rec.scalar_kinds, slot);
+            if kind == KIND_LENGTH_PCT {
                 let mapped = lp_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
+                rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
+            } else if kind == KIND_INTERNED_TEXT {
+                let mapped = str_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
                 rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
             }
         }

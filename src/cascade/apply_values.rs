@@ -7,14 +7,13 @@ use crate::i18n::WritingModeKey;
 use crate::registry::{
     COLD_GROUP_INH_SLOTS, FLAG_INHERITED, PROP_COLOR, PROP_CONTENT, PROP_DIRECTION,
     PROP_FONT_FAMILY, PROP_FONT_SIZE, PROP_FONT_WEIGHT, PROP_LINE_HEIGHT, PROP_TEXT_ORIENTATION,
-    PROP_WRITING_MODE, PropertyDescriptor, PropertyId, SG_COLD_BASE, SG_COLD_INH_SUBARENA,
-    SG_HOT_INH_BITFIELD, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR, SG_HOT_NON_INH_BITFIELD,
-    SG_HOT_NON_INH_SCALAR, descriptor, initial_value_str, keyword_str,
+    PROP_WRITING_MODE, PropertyDescriptor, PropertyId, StorageClass, descriptor, initial_value_str,
+    keyword_str,
 };
 use crate::selector::CascadeOrigin;
 use crate::values::{
-    ComputedValue, eval_bytecode_to_computed, parse_computed_value, parse_font_family_list,
-    parse_shadow_layers_with_current,
+    ComputedValue, ShadowLayer, eval_bytecode_to_computed, parse_computed_value,
+    parse_font_family_list_into_spans, parse_shadow_layers_with_current_into,
 };
 
 use super::{CascadeRuleEntry, CascadeScratch, DEFAULT_FONT_SIZE_PX, RevertScope};
@@ -141,16 +140,17 @@ pub(crate) fn resolve_shadow_value(
     raw: &str,
     calc_ctx: &CalcContext,
     current_color: Rgba8,
+    shadow_scratch: &mut Vec<ShadowLayer>,
     arena: &mut StyleArena,
 ) -> Result<Option<ComputedValue>, CssError> {
-    let Some(layers) = parse_shadow_layers_with_current(raw, calc_ctx, current_color) else {
+    if !parse_shadow_layers_with_current_into(raw, calc_ctx, current_color, shadow_scratch) {
         return Ok(None);
-    };
-    match layers.len() {
+    }
+    match shadow_scratch.len() {
         0 => Ok(Some(ComputedValue::NoneVal)),
-        1 => Ok(Some(ComputedValue::Shadow(layers[0]))),
+        1 => Ok(Some(ComputedValue::Shadow(shadow_scratch[0]))),
         _ => Ok(Some(ComputedValue::ShadowList(
-            arena.intern_shadow_list(&layers)?,
+            arena.intern_shadow_list(shadow_scratch)?,
         ))),
     }
 }
@@ -169,39 +169,42 @@ pub(crate) fn store_computed_into_builders(
     if pid == PROP_FONT_FAMILY
         && let ComputedValue::InternedText(tid) = val
     {
-        let fams = parse_font_family_list(arena.get_string(tid));
+        let mut spans = [(0usize, 0usize); 32];
+        let cnt = parse_font_family_list_into_spans(
+            arena.get_string(tid),
+            &mut scratch.font_fam_scratch,
+            &mut spans,
+        );
         let mut refs: [&str; 32] = [""; 32];
-        let cnt = fams.len().min(32);
-        for (i, s) in fams.iter().take(cnt).enumerate() {
-            refs[i] = s.as_str();
+        for (i, &(s, e)) in spans[..cnt].iter().enumerate() {
+            refs[i] = &scratch.font_fam_scratch[s..e];
         }
         inh.font_family_slice_id = arena.intern_font_family_list(&refs[..cnt])?;
     }
-    match desc.storage_group {
-        SG_HOT_INH_BITFIELD | SG_HOT_INH_I18N => {
+    match desc.storage_class() {
+        StorageClass::HotInhKw | StorageClass::HotInhI18n => {
             if let ComputedValue::Keyword(k) = val {
                 inh.set_keyword(desc, k);
             }
         }
-        SG_HOT_NON_INH_BITFIELD => {
+        StorageClass::HotNonInhKw => {
             if let ComputedValue::Keyword(k) = val {
                 non_inh.set_keyword(desc, k);
             }
         }
-        SG_HOT_INH_SCALAR => arena.set_inh_scalar(inh, desc.bit_width as usize, val)?,
-        SG_HOT_NON_INH_SCALAR => arena.set_non_inh_scalar(non_inh, desc.bit_width as usize, val)?,
-        SG_COLD_INH_SUBARENA => {
-            scratch
-                .cold_inh_builder
-                .set_slot(desc.bit_offset as usize, val);
+        StorageClass::HotInhScalar(slot) => arena.set_inh_scalar(inh, slot as usize, val)?,
+        StorageClass::HotNonInhScalar(slot) => {
+            arena.set_non_inh_scalar(non_inh, slot as usize, val)?;
+        }
+        StorageClass::ColdInh(slot) => {
+            scratch.cold_inh_builder.set_slot(slot as usize, val);
             *cold_inh_dirty = true;
         }
-        sg => {
-            let group = sg.saturating_sub(SG_COLD_BASE) as usize;
-            let list = if (desc.flags & FLAG_INHERITED) != 0 {
-                &mut scratch.cold_inh[group]
+        StorageClass::ColdGroup { group, inherited } => {
+            let list = if inherited {
+                &mut scratch.cold_inh[group as usize]
             } else {
-                &mut scratch.cold_non_inh[group]
+                &mut scratch.cold_non_inh[group as usize]
             };
             if let Some(ex) = list.iter_mut().find(|(s, _)| *s == desc.bit_offset) {
                 ex.1 = val;
@@ -220,20 +223,20 @@ pub(crate) fn copy_computed_from_parents(
     pid: PropertyId,
     desc: &PropertyDescriptor,
 ) -> ComputedValue {
-    match desc.storage_group {
-        SG_HOT_INH_BITFIELD | SG_HOT_INH_I18N => {
+    match desc.storage_class() {
+        StorageClass::HotInhKw | StorageClass::HotInhI18n => {
             ComputedValue::Keyword(parent_inh.get_keyword(desc))
         }
-        SG_HOT_NON_INH_BITFIELD => ComputedValue::Keyword(parent_non_inh.get_keyword(desc)),
-        SG_HOT_INH_SCALAR => arena
-            .get_inh_scalar(parent_inh, desc.bit_width as usize)
+        StorageClass::HotNonInhKw => ComputedValue::Keyword(parent_non_inh.get_keyword(desc)),
+        StorageClass::HotInhScalar(slot) => arena
+            .get_inh_scalar(parent_inh, slot as usize)
             .unwrap_or(ComputedValue::Auto),
-        SG_HOT_NON_INH_SCALAR => arena
-            .get_non_inh_scalar(parent_non_inh, desc.bit_width as usize)
+        StorageClass::HotNonInhScalar(slot) => arena
+            .get_non_inh_scalar(parent_non_inh, slot as usize)
             .unwrap_or(ComputedValue::Auto),
-        SG_COLD_INH_SUBARENA => arena
+        StorageClass::ColdInh(slot) => arena
             .get_cold_inherited(parent_inh.cold_inh_id)
-            .get_slot(desc.bit_offset as usize)
+            .get_slot(slot as usize)
             .unwrap_or_else(|| {
                 parse_computed_value(
                     desc,
@@ -244,9 +247,8 @@ pub(crate) fn copy_computed_from_parents(
                 )
                 .unwrap_or(ComputedValue::Normal)
             }),
-        sg => {
-            let group = sg.saturating_sub(SG_COLD_BASE) as usize;
-            let (mask, off) = if (desc.flags & FLAG_INHERITED) != 0 {
+        StorageClass::ColdGroup { group, inherited } => {
+            let (mask, off) = if inherited {
                 (parent_inh.cold_active_mask, parent_inh.cold_pool_offset)
             } else {
                 (
@@ -255,7 +257,7 @@ pub(crate) fn copy_computed_from_parents(
                 )
             };
             arena
-                .read_cold_value(mask, off, group, desc.bit_offset)
+                .read_cold_value(mask, off, group as usize, desc.bit_offset)
                 .unwrap_or_else(|| {
                     parse_computed_value(
                         desc,
@@ -294,11 +296,13 @@ pub(crate) fn is_content_active(arena: &StyleArena, non_inh_id: u32) -> bool {
     let Some(rec) = arena.hot_non_inherited.get(non_inh_id as usize) else {
         return false;
     };
-    let group = desc.storage_group.saturating_sub(SG_COLD_BASE) as usize;
+    let StorageClass::ColdGroup { group, .. } = desc.storage_class() else {
+        return false;
+    };
     if let Some(cv) = arena.read_cold_value(
         rec.cold_active_mask,
         rec.cold_pool_offset,
-        group,
+        group as usize,
         desc.bit_offset,
     ) {
         return !matches!(

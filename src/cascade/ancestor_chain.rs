@@ -3,24 +3,25 @@ use crate::selector::ElementView;
 
 use super::container_index::CONTAINER_BITSET_WORDS;
 
-pub(crate) const MAX_SHARED_CLASSES: usize = 8;
 const CHAIN_SLOTS: usize = 4096;
 const CHAIN_MASK: usize = CHAIN_SLOTS - 1;
 const SHARING_SLOTS: usize = 256;
 const SHARING_SETS: usize = SHARING_SLOTS / 4;
+const CLASS_POOL_INIT_CAP: usize = 128;
 pub(crate) const UNSHARED_CHAIN_ID: u32 = u32::MAX;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct AncestorChainEntry {
     pub parent_chain_id: u32,
     pub relevant_attr_hash: u64,
+    pub class_hash: u64,
     pub lang_str_id: u32,
     pub tag_atom: u32,
     pub id_atom: u32,
-    pub classes: [u32; MAX_SHARED_CLASSES],
+    pub class_start: u32,
+    pub class_len: u16,
     pub pseudo_state: u16,
     pub dir: u8,
-    pub class_count: u8,
     pub container_masks: [u64; CONTAINER_BITSET_WORDS],
 }
 
@@ -37,6 +38,7 @@ pub(crate) struct AncestorChainTable {
     epoch: u32,
     slots: Vec<ChainSlot>,
     entries: Vec<AncestorChainEntry>,
+    class_pool: Vec<u32>,
 }
 
 impl Default for AncestorChainTable {
@@ -45,6 +47,7 @@ impl Default for AncestorChainTable {
             epoch: 1,
             slots: vec![ChainSlot::default(); CHAIN_SLOTS],
             entries: Vec::with_capacity(256),
+            class_pool: Vec::with_capacity(CLASS_POOL_INIT_CAP),
         }
     }
 }
@@ -59,6 +62,7 @@ impl AncestorChainTable {
         }
         self.entries.clear();
         self.entries.push(AncestorChainEntry::default());
+        self.class_pool.clear();
     }
 
     pub fn intern_node<'a, E: ElementView<'a>>(
@@ -69,31 +73,50 @@ impl AncestorChainTable {
         lang_str_id: u32,
         container_masks: [u64; CONTAINER_BITSET_WORDS],
     ) -> u32 {
-        if parent_chain_id == UNSHARED_CHAIN_ID || elem.class_atoms().len() > MAX_SHARED_CLASSES {
+        if parent_chain_id == UNSHARED_CHAIN_ID {
             return UNSHARED_CHAIN_ID;
         }
-        let mut classes = [0u32; MAX_SHARED_CLASSES];
         let cs = elem.class_atoms();
-        classes[..cs.len()].copy_from_slice(cs);
-        let entry = AncestorChainEntry {
+        let class_len = cs.len().min(u16::MAX as usize);
+        let cs_trimmed = &cs[..class_len];
+        let class_hash = hash_u32_slice_64(cs_trimmed);
+        let relevant_attr_hash = elem.relevant_attr_hash(relevant_attrs);
+        let tag_atom = elem.tag_atom();
+        let id_atom = elem.id_atom();
+        let pseudo_state = elem.pseudo_state().0;
+        let dir = elem.directionality() as u8;
+        let h = hash_chain_fields(
             parent_chain_id,
-            relevant_attr_hash: elem.relevant_attr_hash(relevant_attrs),
+            relevant_attr_hash,
+            class_hash,
             lang_str_id,
-            tag_atom: elem.tag_atom(),
-            id_atom: elem.id_atom(),
-            classes,
-            pseudo_state: elem.pseudo_state().0,
-            dir: elem.directionality() as u8,
-            class_count: cs.len() as u8,
-            container_masks,
-        };
-        let h = hash_chain_entry(&entry);
+            tag_atom,
+            id_atom,
+            pseudo_state,
+            dir,
+            class_len as u16,
+            &container_masks,
+        );
         let mut idx = (h as usize) & CHAIN_MASK;
         for _ in 0..CHAIN_SLOTS {
             let slot = self.slots[idx];
             if slot.epoch != self.epoch {
+                let class_start = self.class_pool.len() as u32;
+                self.class_pool.extend_from_slice(cs_trimmed);
                 let id = self.entries.len() as u32;
-                self.entries.push(entry);
+                self.entries.push(AncestorChainEntry {
+                    parent_chain_id,
+                    relevant_attr_hash,
+                    class_hash,
+                    lang_str_id,
+                    tag_atom,
+                    id_atom,
+                    class_start,
+                    class_len: class_len as u16,
+                    pseudo_state,
+                    dir,
+                    container_masks,
+                });
                 self.slots[idx] = ChainSlot {
                     epoch: self.epoch,
                     entry_idx: id,
@@ -101,7 +124,23 @@ impl AncestorChainTable {
                 };
                 return id;
             }
-            if slot.hash == h && self.entries[slot.entry_idx as usize] == entry {
+            let ex = &self.entries[slot.entry_idx as usize];
+            if slot.hash == h
+                && ex.parent_chain_id == parent_chain_id
+                && ex.relevant_attr_hash == relevant_attr_hash
+                && ex.class_hash == class_hash
+                && ex.lang_str_id == lang_str_id
+                && ex.tag_atom == tag_atom
+                && ex.id_atom == id_atom
+                && ex.pseudo_state == pseudo_state
+                && ex.dir == dir
+                && usize::from(ex.class_len) == class_len
+                && ex.container_masks == container_masks
+                && self
+                    .class_pool
+                    .get(ex.class_start as usize..ex.class_start as usize + class_len)
+                    == Some(cs_trimmed)
+            {
                 return slot.entry_idx;
             }
             idx = (idx + 1) & CHAIN_MASK;
@@ -111,14 +150,15 @@ impl AncestorChainTable {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SharingKey {
+pub(crate) struct SharingKey<'a> {
     pub ancestor_chain_id: u32,
     pub relevant_attr_hash: u64,
     pub struct_sig: u64,
     pub container_masks: [u64; CONTAINER_BITSET_WORDS],
     pub lang_hash: u64,
+    pub class_hash: u64,
     pub set_base: usize,
-    pub classes: [u32; MAX_SHARED_CLASSES],
+    pub classes: &'a [u32],
     pub tag_atom: u32,
     pub parent_inh_id: u32,
     pub parent_non_inh_id: u32,
@@ -127,7 +167,6 @@ pub(crate) struct SharingKey {
     pub pseudo_state: u16,
     pub dir: u8,
     pub struct_flags: u8,
-    pub class_count: u8,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -137,7 +176,9 @@ pub(crate) struct SharingSlot {
     pub struct_sig: u64,
     pub container_masks: [u64; CONTAINER_BITSET_WORDS],
     pub lang_hash: u64,
-    pub classes: [u32; MAX_SHARED_CLASSES],
+    pub class_hash: u64,
+    pub class_start: u32,
+    pub class_len: u16,
     pub before_pair: Option<(u32, u32)>,
     pub after_pair: Option<(u32, u32)>,
     pub tag_atom: u32,
@@ -151,7 +192,6 @@ pub(crate) struct SharingSlot {
     pub pseudo_state: u16,
     pub dir: u8,
     pub struct_flags: u8,
-    pub class_count: u8,
     pub valid_epoch: u32,
 }
 
@@ -159,6 +199,7 @@ pub(crate) struct SharingSlot {
 pub(crate) struct SharingCache {
     epoch: u32,
     slots: Vec<SharingSlot>,
+    class_pool: Vec<u32>,
 }
 
 impl Default for SharingCache {
@@ -166,6 +207,7 @@ impl Default for SharingCache {
         Self {
             epoch: 1,
             slots: vec![SharingSlot::default(); SHARING_SLOTS],
+            class_pool: Vec::with_capacity(CLASS_POOL_INIT_CAP),
         }
     }
 }
@@ -178,6 +220,7 @@ impl SharingCache {
                 s.valid_epoch = 0;
             }
         }
+        self.class_pool.clear();
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -191,7 +234,7 @@ impl SharingCache {
         container_masks: [u64; CONTAINER_BITSET_WORDS],
         has_overflow_containers: bool,
         arena: &StyleArena,
-    ) -> Option<SharingKey> {
+    ) -> Option<SharingKey<'a>> {
         if ancestor_chain_id == UNSHARED_CHAIN_ID
             || has_overflow_containers
             || elem.id_atom() != 0
@@ -201,12 +244,9 @@ impl SharingCache {
         {
             return None;
         }
-        let class_slice = elem.class_atoms();
-        if class_slice.len() > MAX_SHARED_CLASSES {
-            return None;
-        }
-        let mut classes = [0u32; MAX_SHARED_CLASSES];
-        classes[..class_slice.len()].copy_from_slice(class_slice);
+        let raw_classes = elem.class_atoms();
+        let classes = &raw_classes[..raw_classes.len().min(u16::MAX as usize)];
+        let class_hash = hash_u32_slice_64(classes);
 
         let tag_atom = elem.tag_atom();
         let relevant_attr_hash = elem.relevant_attr_hash(relevant_attrs);
@@ -250,15 +290,13 @@ impl SharingCache {
 
         let mut h = relevant_attr_hash
             ^ struct_sig
+            ^ class_hash
             ^ container_masks[0]
             ^ container_masks[1].rotate_left(13)
             ^ container_masks[2].rotate_left(29)
             ^ container_masks[3].rotate_left(47)
             ^ lang_hash
             ^ (u64::from(ancestor_chain_id).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        for &c in class_slice {
-            h ^= u64::from(c).wrapping_mul(0x517C_C1B7_2722_0A95);
-        }
         h ^= u64::from(tag_atom).wrapping_mul(0x2545_F491_4F6C_DD1D);
         h ^= u64::from(pseudo_state) | (u64::from(struct_flags) << 16) | (u64::from(dir) << 24);
         h ^= u64::from(parent_handle.inherited_id()) << 32;
@@ -270,6 +308,7 @@ impl SharingCache {
             struct_sig,
             container_masks,
             lang_hash,
+            class_hash,
             set_base,
             classes,
             tag_atom,
@@ -280,19 +319,19 @@ impl SharingCache {
             pseudo_state,
             dir,
             struct_flags,
-            class_count: class_slice.len() as u8,
         })
     }
 
     #[inline]
-    pub fn lookup(&self, key: &SharingKey) -> Option<&SharingSlot> {
+    pub fn lookup(&self, key: &SharingKey<'_>) -> Option<&SharingSlot> {
         let base = key.set_base;
         for i in 0..4 {
             let slot = &self.slots[base + i];
             if slot.valid_epoch == self.epoch
                 && slot.ancestor_chain_id == key.ancestor_chain_id
                 && slot.tag_atom == key.tag_atom
-                && slot.class_count == key.class_count
+                && slot.class_hash == key.class_hash
+                && usize::from(slot.class_len) == key.classes.len()
                 && slot.pseudo_state == key.pseudo_state
                 && slot.dir == key.dir
                 && slot.struct_flags == key.struct_flags
@@ -304,8 +343,10 @@ impl SharingCache {
                 && slot.relevant_attr_hash == key.relevant_attr_hash
                 && slot.struct_sig == key.struct_sig
                 && slot.container_masks == key.container_masks
-                && slot.classes[..key.class_count as usize]
-                    == key.classes[..key.class_count as usize]
+                && self
+                    .class_pool
+                    .get(slot.class_start as usize..slot.class_start as usize + key.classes.len())
+                    == Some(key.classes)
             {
                 return Some(slot);
             }
@@ -316,7 +357,7 @@ impl SharingCache {
     #[inline]
     pub fn insert(
         &mut self,
-        key: &SharingKey,
+        key: &SharingKey<'_>,
         inherited_id: u32,
         non_inherited_id: u32,
         rule_node_id: u32,
@@ -331,13 +372,17 @@ impl SharingCache {
                 break;
             }
         }
+        let class_start = self.class_pool.len() as u32;
+        self.class_pool.extend_from_slice(key.classes);
         self.slots[target] = SharingSlot {
             ancestor_chain_id: key.ancestor_chain_id,
             relevant_attr_hash: key.relevant_attr_hash,
             struct_sig: key.struct_sig,
             container_masks: key.container_masks,
             lang_hash: key.lang_hash,
-            classes: key.classes,
+            class_hash: key.class_hash,
+            class_start,
+            class_len: key.classes.len() as u16,
             before_pair,
             after_pair,
             tag_atom: key.tag_atom,
@@ -351,31 +396,50 @@ impl SharingCache {
             pseudo_state: key.pseudo_state,
             dir: key.dir,
             struct_flags: key.struct_flags,
-            class_count: key.class_count,
             valid_epoch: self.epoch,
         };
     }
 }
 
-fn hash_chain_entry(e: &AncestorChainEntry) -> u64 {
+#[expect(clippy::too_many_arguments)]
+fn hash_chain_fields(
+    parent_chain_id: u32,
+    relevant_attr_hash: u64,
+    class_hash: u64,
+    lang_str_id: u32,
+    tag_atom: u32,
+    id_atom: u32,
+    pseudo_state: u16,
+    dir: u8,
+    class_len: u16,
+    container_masks: &[u64; CONTAINER_BITSET_WORDS],
+) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
         *h = h.wrapping_mul(0x0100_0000_01B3);
     };
-    mix(&mut h, u64::from(e.parent_chain_id));
-    mix(&mut h, e.relevant_attr_hash);
-    mix(&mut h, u64::from(e.lang_str_id));
-    mix(&mut h, (u64::from(e.tag_atom) << 32) | u64::from(e.id_atom));
+    mix(&mut h, u64::from(parent_chain_id));
+    mix(&mut h, relevant_attr_hash);
+    mix(&mut h, class_hash);
+    mix(&mut h, u64::from(lang_str_id));
+    mix(&mut h, (u64::from(tag_atom) << 32) | u64::from(id_atom));
     mix(
         &mut h,
-        u64::from(e.pseudo_state) | (u64::from(e.dir) << 16) | (u64::from(e.class_count) << 24),
+        u64::from(pseudo_state) | (u64::from(dir) << 16) | (u64::from(class_len) << 32),
     );
-    for &m in &e.container_masks {
+    for &m in container_masks {
         mix(&mut h, m);
     }
-    for &c in &e.classes[..e.class_count as usize] {
-        mix(&mut h, u64::from(c));
+    h
+}
+
+#[inline]
+fn hash_u32_slice_64(items: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in items {
+        h ^= u64::from(v);
+        h = h.wrapping_mul(0x0100_0000_01B3);
     }
     h
 }

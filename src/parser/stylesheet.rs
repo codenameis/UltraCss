@@ -190,9 +190,12 @@ impl Stylesheet {
         self.rules.get(rule_idx).and_then(|r| r.container_idx)
     }
 
+    /// Returns `true` when rule `rule_idx` contains any `var(...)` declaration reference.
     #[inline]
-    pub fn rule_flags(&self, rule_idx: usize) -> u16 {
-        self.rules.get(rule_idx).map_or(0, |r| r.flags)
+    pub fn rule_uses_var(&self, rule_idx: usize) -> bool {
+        self.rules
+            .get(rule_idx)
+            .is_some_and(|r| (r.flags & crate::parser::RULE_FLAG_USES_VAR) != 0)
     }
 
     pub fn rule_decl_property_ids(&self, rule_idx: usize) -> impl Iterator<Item = PropertyId> + '_ {
@@ -273,7 +276,7 @@ impl Stylesheet {
     }
 
     #[inline]
-    pub fn custom_decls_slice(&self, rule: &CssRule) -> &[CustomDecl] {
+    pub(crate) fn custom_decls_slice(&self, rule: &CssRule) -> &[CustomDecl] {
         let s = rule.custom_start as usize;
         let e = s
             .saturating_add(rule.custom_len as usize)
@@ -604,7 +607,6 @@ impl Stylesheet {
                     custom_len,
                     origin,
                     layer_order,
-                    source_order,
                     media_idx,
                     container_idx,
                     flags,

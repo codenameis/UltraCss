@@ -3,7 +3,7 @@ use super::spaces::{
     U8_MAX_F32, clamp_u8, hsl_to_srgb, lab_to_linear_srgb, linear_to_rgba8, oklab_to_linear_srgb,
     rgba8_to_lab, rgba8_to_oklab, srgb_comp_to_linear, srgb_to_hsl,
 };
-use super::{CssColor, Rgba8, split_top_level_commas};
+use super::{CssColor, Rgba8};
 
 #[derive(Clone, Copy)]
 enum MixHueMethod {
@@ -46,22 +46,52 @@ fn interpolate_hue(h1: f32, h2: f32, w1: f32, w2: f32, method: MixHueMethod) -> 
     (a * w1 + b * w2).rem_euclid(360.0)
 }
 
+fn split_mix_args(s: &str) -> Option<[&str; 3]> {
+    let mut out = [""; 3];
+    let mut len = 0usize;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if len >= 3 {
+                    return None;
+                }
+                out[len] = s.get(start..idx)?.trim();
+                len += 1;
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s.get(start..)?.trim();
+    if !tail.is_empty() {
+        if len >= 3 {
+            return None;
+        }
+        out[len] = tail;
+        len += 1;
+    }
+    (len == 3).then_some(out)
+}
+
 /// Evaluates `color-mix(in <space> [<hue-method>], c1 [p1], c2 [p2])`.
 pub(super) fn parse_color_mix(inner: &str, current_color: Option<Rgba8>) -> Option<CssColor> {
-    let args = split_top_level_commas(inner);
-    if args.len() != 3 {
+    let args = split_mix_args(inner)?;
+    let mut space_iter = args[0].split_whitespace();
+    let in_kw = space_iter.next()?;
+    if !in_kw.eq_ignore_ascii_case("in") {
         return None;
     }
-    let space_tokens: Vec<&str> = args[0].split_whitespace().collect();
-    if space_tokens.len() < 2 || !space_tokens[0].eq_ignore_ascii_case("in") {
-        return None;
-    }
-    let space = space_tokens[1].to_ascii_lowercase();
-    let hue_method = match space_tokens.get(2).map(|s| s.to_ascii_lowercase()).as_deref() {
-        None | Some("shorter") => MixHueMethod::Shorter,
-        Some("longer") => MixHueMethod::Longer,
-        Some("increasing") => MixHueMethod::Increasing,
-        Some("decreasing") => MixHueMethod::Decreasing,
+    let space = space_iter.next()?;
+    let hue_method = match space_iter.next() {
+        None => MixHueMethod::Shorter,
+        Some(h) if h.eq_ignore_ascii_case("shorter") => MixHueMethod::Shorter,
+        Some(h) if h.eq_ignore_ascii_case("longer") => MixHueMethod::Longer,
+        Some(h) if h.eq_ignore_ascii_case("increasing") => MixHueMethod::Increasing,
+        Some(h) if h.eq_ignore_ascii_case("decreasing") => MixHueMethod::Decreasing,
         _ => return None,
     };
     let (c1, p1) = parse_mix_stop(args[1], current_color)?;
@@ -94,87 +124,87 @@ pub(super) fn parse_color_mix(inner: &str, current_color: Option<Rgba8>) -> Opti
         return Some(CssColor::Rgba(Rgba8::TRANSPARENT));
     }
 
-    let mix_lin = match space.as_str() {
-        "srgb" => {
-            let norm = alpha_mult / out_a;
-            let sr = (r1 * a1 * w1 + r2 * a2 * w2) * norm;
-            let sg = (g1 * a1 * w1 + g2 * a2 * w2) * norm;
-            let sb = (b1 * a1 * w1 + b2 * a2 * w2) * norm;
-            return Some(CssColor::Rgba(Rgba8::from_rgba(
-                clamp_u8(sr * U8_MAX_F32),
-                clamp_u8(sg * U8_MAX_F32),
-                clamp_u8(sb * U8_MAX_F32),
-                clamp_u8(out_a * U8_MAX_F32),
-            )));
-        }
-        "srgb-linear" | "display-p3" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "xyz"
-        | "xyz-d50" | "xyz-d65" => {
-            let norm = alpha_mult / out_a;
-            let lr = (srgb_comp_to_linear(r1) * a1 * w1 + srgb_comp_to_linear(r2) * a2 * w2) * norm;
-            let lg = (srgb_comp_to_linear(g1) * a1 * w1 + srgb_comp_to_linear(g2) * a2 * w2) * norm;
-            let lb = (srgb_comp_to_linear(b1) * a1 * w1 + srgb_comp_to_linear(b2) * a2 * w2) * norm;
-            [lr, lg, lb]
-        }
-        "oklab" => {
-            let o1 = rgba8_to_oklab(col1);
-            let o2 = rgba8_to_oklab(col2);
-            let l = o1[0] * w1 + o2[0] * w2;
-            let a = o1[1] * w1 + o2[1] * w2;
-            let b = o1[2] * w1 + o2[2] * w2;
-            oklab_to_linear_srgb(l, a, b)
-        }
-        "oklch" => {
-            let o1 = rgba8_to_oklab(col1);
-            let o2 = rgba8_to_oklab(col2);
-            let c1 = (o1[1] * o1[1] + o1[2] * o1[2]).sqrt();
-            let c2 = (o2[1] * o2[1] + o2[2] * o2[2]).sqrt();
-            let h1 = o1[2].atan2(o1[1]).to_degrees();
-            let h2 = o2[2].atan2(o2[1]).to_degrees();
-            let l = o1[0] * w1 + o2[0] * w2;
-            let c = c1 * w1 + c2 * w2;
-            let h = interpolate_hue(h1, h2, w1, w2, hue_method).to_radians();
-            oklab_to_linear_srgb(l, c * h.cos(), c * h.sin())
-        }
-        "lab" => {
-            let l1 = rgba8_to_lab(col1);
-            let l2 = rgba8_to_lab(col2);
-            lab_to_linear_srgb(
-                l1[0] * w1 + l2[0] * w2,
-                l1[1] * w1 + l2[1] * w2,
-                l1[2] * w1 + l2[2] * w2,
-            )
-        }
-        "lch" => {
-            let l1 = rgba8_to_lab(col1);
-            let l2 = rgba8_to_lab(col2);
-            let c1 = (l1[1] * l1[1] + l1[2] * l1[2]).sqrt();
-            let c2 = (l2[1] * l2[1] + l2[2] * l2[2]).sqrt();
-            let h = interpolate_hue(
-                l1[2].atan2(l1[1]).to_degrees(),
-                l2[2].atan2(l2[1]).to_degrees(),
-                w1,
-                w2,
-                hue_method,
-            )
-            .to_radians();
-            let c = c1 * w1 + c2 * w2;
-            lab_to_linear_srgb(l1[0] * w1 + l2[0] * w2, c * h.cos(), c * h.sin())
-        }
-        "hsl" | "hwb" => {
-            let hsl1 = srgb_to_hsl(r1, g1, b1);
-            let hsl2 = srgb_to_hsl(r2, g2, b2);
-            let h = interpolate_hue(hsl1[0], hsl2[0], w1, w2, hue_method);
-            let s = hsl1[1] * w1 + hsl2[1] * w2;
-            let l = hsl1[2] * w1 + hsl2[2] * w2;
-            let [sr, sg, sb] = hsl_to_srgb(h, s, l);
-            return Some(CssColor::Rgba(Rgba8::from_rgba(
-                clamp_u8(sr * U8_MAX_F32),
-                clamp_u8(sg * U8_MAX_F32),
-                clamp_u8(sb * U8_MAX_F32),
-                clamp_u8(out_a * U8_MAX_F32),
-            )));
-        }
-        _ => return None,
+    let mix_lin = if space.eq_ignore_ascii_case("srgb") {
+        let norm = alpha_mult / out_a;
+        let sr = (r1 * a1 * w1 + r2 * a2 * w2) * norm;
+        let sg = (g1 * a1 * w1 + g2 * a2 * w2) * norm;
+        let sb = (b1 * a1 * w1 + b2 * a2 * w2) * norm;
+        return Some(CssColor::Rgba(Rgba8::from_rgba(
+            clamp_u8(sr * U8_MAX_F32),
+            clamp_u8(sg * U8_MAX_F32),
+            clamp_u8(sb * U8_MAX_F32),
+            clamp_u8(out_a * U8_MAX_F32),
+        )));
+    } else if space.eq_ignore_ascii_case("srgb-linear")
+        || space.eq_ignore_ascii_case("display-p3")
+        || space.eq_ignore_ascii_case("a98-rgb")
+        || space.eq_ignore_ascii_case("prophoto-rgb")
+        || space.eq_ignore_ascii_case("rec2020")
+        || space.eq_ignore_ascii_case("xyz")
+        || space.eq_ignore_ascii_case("xyz-d50")
+        || space.eq_ignore_ascii_case("xyz-d65")
+    {
+        let norm = alpha_mult / out_a;
+        let lr = (srgb_comp_to_linear(r1) * a1 * w1 + srgb_comp_to_linear(r2) * a2 * w2) * norm;
+        let lg = (srgb_comp_to_linear(g1) * a1 * w1 + srgb_comp_to_linear(g2) * a2 * w2) * norm;
+        let lb = (srgb_comp_to_linear(b1) * a1 * w1 + srgb_comp_to_linear(b2) * a2 * w2) * norm;
+        [lr, lg, lb]
+    } else if space.eq_ignore_ascii_case("oklab") {
+        let o1 = rgba8_to_oklab(col1);
+        let o2 = rgba8_to_oklab(col2);
+        let l = o1[0] * w1 + o2[0] * w2;
+        let a = o1[1] * w1 + o2[1] * w2;
+        let b = o1[2] * w1 + o2[2] * w2;
+        oklab_to_linear_srgb(l, a, b)
+    } else if space.eq_ignore_ascii_case("oklch") {
+        let o1 = rgba8_to_oklab(col1);
+        let o2 = rgba8_to_oklab(col2);
+        let c1 = (o1[1] * o1[1] + o1[2] * o1[2]).sqrt();
+        let c2 = (o2[1] * o2[1] + o2[2] * o2[2]).sqrt();
+        let h1 = o1[2].atan2(o1[1]).to_degrees();
+        let h2 = o2[2].atan2(o2[1]).to_degrees();
+        let l = o1[0] * w1 + o2[0] * w2;
+        let c = c1 * w1 + c2 * w2;
+        let h = interpolate_hue(h1, h2, w1, w2, hue_method).to_radians();
+        oklab_to_linear_srgb(l, c * h.cos(), c * h.sin())
+    } else if space.eq_ignore_ascii_case("lab") {
+        let l1 = rgba8_to_lab(col1);
+        let l2 = rgba8_to_lab(col2);
+        lab_to_linear_srgb(
+            l1[0] * w1 + l2[0] * w2,
+            l1[1] * w1 + l2[1] * w2,
+            l1[2] * w1 + l2[2] * w2,
+        )
+    } else if space.eq_ignore_ascii_case("lch") {
+        let l1 = rgba8_to_lab(col1);
+        let l2 = rgba8_to_lab(col2);
+        let c1 = (l1[1] * l1[1] + l1[2] * l1[2]).sqrt();
+        let c2 = (l2[1] * l2[1] + l2[2] * l2[2]).sqrt();
+        let h = interpolate_hue(
+            l1[2].atan2(l1[1]).to_degrees(),
+            l2[2].atan2(l2[1]).to_degrees(),
+            w1,
+            w2,
+            hue_method,
+        )
+        .to_radians();
+        let c = c1 * w1 + c2 * w2;
+        lab_to_linear_srgb(l1[0] * w1 + l2[0] * w2, c * h.cos(), c * h.sin())
+    } else if space.eq_ignore_ascii_case("hsl") || space.eq_ignore_ascii_case("hwb") {
+        let hsl1 = srgb_to_hsl(r1, g1, b1);
+        let hsl2 = srgb_to_hsl(r2, g2, b2);
+        let h = interpolate_hue(hsl1[0], hsl2[0], w1, w2, hue_method);
+        let s = hsl1[1] * w1 + hsl2[1] * w2;
+        let l = hsl1[2] * w1 + hsl2[2] * w2;
+        let [sr, sg, sb] = hsl_to_srgb(h, s, l);
+        return Some(CssColor::Rgba(Rgba8::from_rgba(
+            clamp_u8(sr * U8_MAX_F32),
+            clamp_u8(sg * U8_MAX_F32),
+            clamp_u8(sb * U8_MAX_F32),
+            clamp_u8(out_a * U8_MAX_F32),
+        )));
+    } else {
+        return None;
     };
 
     Some(CssColor::Rgba(linear_to_rgba8(

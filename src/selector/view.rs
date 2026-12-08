@@ -87,34 +87,48 @@ pub trait ElementView<'a>: Copy {
     fn sibling_count(self) -> usize;
 
     fn type_index(self) -> usize {
+        const MAX_SIBLING_SCAN: usize = 65_536;
         let tag = self.tag_atom();
         let mut count = 1usize;
         let mut cur = self.prev_sibling();
-        while let Some(s) = cur {
+        let mut steps = 0usize;
+        while let Some(s) = cur
+            && steps < MAX_SIBLING_SCAN
+        {
             if s.tag_atom() == tag {
                 count += 1;
             }
             cur = s.prev_sibling();
+            steps += 1;
         }
         count
     }
 
     fn type_sibling_count(self) -> usize {
+        const MAX_SIBLING_SCAN: usize = 65_536;
         let tag = self.tag_atom();
         let mut count = 1usize;
         let mut cur = self.prev_sibling();
-        while let Some(s) = cur {
+        let mut steps = 0usize;
+        while let Some(s) = cur
+            && steps < MAX_SIBLING_SCAN
+        {
             if s.tag_atom() == tag {
                 count += 1;
             }
             cur = s.prev_sibling();
+            steps += 1;
         }
         let mut next = self.next_sibling();
-        while let Some(s) = next {
+        steps = 0;
+        while let Some(s) = next
+            && steps < MAX_SIBLING_SCAN
+        {
             if s.tag_atom() == tag {
                 count += 1;
             }
             next = s.next_sibling();
+            steps += 1;
         }
         count
     }

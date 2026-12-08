@@ -18,16 +18,16 @@ pub use stylesheet::Stylesheet;
 /// Maximum nested rule / at-rule recursion depth tolerated before emitting a syntax diagnostic.
 pub const MAX_PARSE_DEPTH: usize = 64;
 /// Sentinel used inside [`RuleFastHeader`] when `media_idx` or `container_idx` is absent.
-pub const HEADER_NONE_IDX: u16 = u16::MAX;
+pub(crate) const HEADER_NONE_IDX: u16 = u16::MAX;
 
-pub const RULE_FLAG_HAS_IMPORTANT: u16 = 1 << 0;
-pub const RULE_FLAG_HAS_EARLY_PROPS: u16 = 1 << 1;
-pub const RULE_FLAG_HAS_CUSTOM_PROPS: u16 = 1 << 2;
-pub const RULE_FLAG_USES_VAR: u16 = 1 << 3;
-pub const RULE_FLAG_USES_CQ_UNITS: u16 = 1 << 4;
-pub const RULE_FLAG_USES_ROOT_FONT_UNITS: u16 = 1 << 5;
-pub const RULE_FLAG_USES_LOGICAL: u16 = 1 << 6;
-pub const RULE_FLAG_HAS_REVERT: u16 = 1 << 7;
+pub(crate) const RULE_FLAG_HAS_IMPORTANT: u16 = 1 << 0;
+pub(crate) const RULE_FLAG_HAS_EARLY_PROPS: u16 = 1 << 1;
+pub(crate) const RULE_FLAG_HAS_CUSTOM_PROPS: u16 = 1 << 2;
+pub(crate) const RULE_FLAG_USES_VAR: u16 = 1 << 3;
+pub(crate) const RULE_FLAG_USES_CQ_UNITS: u16 = 1 << 4;
+pub(crate) const RULE_FLAG_USES_ROOT_FONT_UNITS: u16 = 1 << 5;
+pub(crate) const RULE_FLAG_USES_LOGICAL: u16 = 1 << 6;
+pub(crate) const RULE_FLAG_HAS_REVERT: u16 = 1 << 7;
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -41,7 +41,7 @@ const _: () = {
 /// 16-byte dense selector header stored in cache-linear prefilter arrays alongside [`Stylesheet::rules`].
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
-pub struct RuleFastHeader {
+pub(crate) struct RuleFastHeader {
     pub bloom_lo: u64,
     pub pseudo_mask: u16,
     pub flags: u16,
@@ -63,8 +63,17 @@ impl Default for RuleFastHeader {
 
 /// Single `--custom-property: value` entry referencing [`crate::bytecode::DeclarationPool::text`].
 #[derive(Clone, Copy, Debug)]
-pub struct CustomDecl {
+pub(crate) struct CustomDecl {
     pub name_atom: u32,
+    pub val_off: u32,
+    pub val_len: u16,
+    pub important: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InlineCustomSpan {
+    pub name_off: u32,
+    pub name_len: u16,
     pub val_off: u32,
     pub val_len: u16,
     pub important: bool,
@@ -72,14 +81,13 @@ pub struct CustomDecl {
 
 /// Compiled style rule stored in [`Stylesheet`].
 #[derive(Clone, Debug)]
-pub struct CssRule {
+pub(crate) struct CssRule {
     pub selector: Selector,
     pub decls: DeclBlock,
     pub custom_start: u32,
     pub custom_len: u16,
     pub origin: CascadeOrigin,
     pub layer_order: u16,
-    pub source_order: u32,
     pub media_idx: Option<u16>,
     pub container_idx: Option<u16>,
     pub flags: u16,

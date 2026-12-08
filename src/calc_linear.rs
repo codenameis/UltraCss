@@ -273,11 +273,13 @@ impl<'a> LinearParser<'a> {
                 self.pos += 1;
                 return Some(inner);
             }
-            return match ident.to_ascii_lowercase().as_str() {
-                "pi" => Some(LinearTerm::scalar(core::f32::consts::PI)),
-                "e" => Some(LinearTerm::scalar(core::f32::consts::E)),
-                _ => None,
-            };
+            if ident.eq_ignore_ascii_case("pi") {
+                return Some(LinearTerm::scalar(core::f32::consts::PI));
+            }
+            if ident.eq_ignore_ascii_case("e") {
+                return Some(LinearTerm::scalar(core::f32::consts::E));
+            }
+            return None;
         }
         if b == b'-' && self.bytes.get(self.pos + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'(') {
             self.pos += 1;

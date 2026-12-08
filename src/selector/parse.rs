@@ -18,7 +18,7 @@ pub fn parse_selector_list_into(
     pool: &mut SelectorPool,
 ) -> Vec<Selector> {
     let mut hit_depth_limit = false;
-    parse_list_inner(raw, atoms, pool, 0, &mut hit_depth_limit)
+    parse_list_inner(raw, atoms, pool, 0, false, &mut hit_depth_limit)
 }
 
 fn parse_list_inner(
@@ -26,6 +26,7 @@ fn parse_list_inner(
     atoms: &mut AtomTable,
     pool: &mut SelectorPool,
     depth: usize,
+    allow_relative: bool,
     hit_depth_limit: &mut bool,
 ) -> Vec<Selector> {
     if depth >= MAX_SELECTOR_DEPTH {
@@ -38,7 +39,9 @@ fn parse_list_inner(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(sel) = parse_single_selector(trimmed, atoms, pool, depth, hit_depth_limit) {
+        if let Some(sel) =
+            parse_single_selector(trimmed, atoms, pool, depth, allow_relative, hit_depth_limit)
+        {
             out.push(sel);
         }
     }
@@ -50,6 +53,7 @@ fn parse_single_selector(
     atoms: &mut AtomTable,
     pool: &mut SelectorPool,
     depth: usize,
+    allow_relative: bool,
     hit_depth_limit: &mut bool,
 ) -> Option<Selector> {
     let mut compound_ranges_ltr: Vec<(Combinator, usize, usize)> = Vec::new();
@@ -71,16 +75,25 @@ fn parse_single_selector(
         if compound_ranges_ltr.is_empty() && pending_comb == Combinator::None {
             match bytes[i] {
                 b'>' => {
+                    if !allow_relative {
+                        valid = false;
+                    }
                     i += 1;
                     pending_comb = Combinator::Child;
                     continue;
                 }
                 b'+' => {
+                    if !allow_relative {
+                        valid = false;
+                    }
                     i += 1;
                     pending_comb = Combinator::NextSibling;
                     continue;
                 }
                 b'~' => {
+                    if !allow_relative {
+                        valid = false;
+                    }
                     i += 1;
                     pending_comb = Combinator::SubsequentSibling;
                     continue;
@@ -89,12 +102,16 @@ fn parse_single_selector(
             }
         }
         let p_start = staged_words.len();
-        let had_pe_before = pseudo_element != PseudoElement::None;
-        let _ = had_pe_before;
+        if pseudo_element != PseudoElement::None {
+            valid = false;
+        }
         while i < len {
             let b = bytes[i];
             if b.is_ascii_whitespace() || b == b'>' || b == b'+' || b == b'~' {
                 break;
+            }
+            if pseudo_element != PseudoElement::None {
+                valid = false;
             }
             match b {
                 b'*' => {
@@ -157,7 +174,9 @@ fn parse_single_selector(
                             );
                         }
                     } else if is_double || name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after") {
-                        if name.eq_ignore_ascii_case("before") {
+                        if pseudo_element != PseudoElement::None {
+                            valid = false;
+                        } else if name.eq_ignore_ascii_case("before") {
                             pseudo_element = PseudoElement::Before;
                         } else if name.eq_ignore_ascii_case("after") {
                             pseudo_element = PseudoElement::After;
@@ -188,6 +207,7 @@ fn parse_single_selector(
             valid = false;
         }
         compound_ranges_ltr.push((pending_comb, p_start, p_end));
+        pending_comb = Combinator::None;
 
         let mut saw_ws = false;
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -217,6 +237,9 @@ fn parse_single_selector(
 
     if compound_ranges_ltr.is_empty() {
         return None;
+    }
+    if pending_comb != Combinator::None {
+        valid = false;
     }
 
     let compound_count = compound_ranges_ltr.len().min(u8::MAX as usize) as u8;
@@ -404,7 +427,24 @@ fn push_fn_pseudo(
                 "not" => OpTag::Not,
                 _ => OpTag::Has,
             };
-            let subs = parse_list_inner(inner, atoms, pool, depth + 1, hit_depth_limit);
+            let mut subs = parse_list_inner(
+                inner,
+                atoms,
+                pool,
+                depth + 1,
+                tag == OpTag::Has,
+                hit_depth_limit,
+            );
+            for sub in &mut subs {
+                if sub.pseudo_element != PseudoElement::None {
+                    sub.valid = false;
+                }
+            }
+            if matches!(tag, OpTag::Not | OpTag::Has)
+                && (subs.is_empty() || subs.iter().any(|s| !s.valid))
+            {
+                *valid = false;
+            }
             let lid = pool.push_sub_list(&subs);
             out.push(pack_op_header(tag, 0, 0));
             out.push(lid);

@@ -95,7 +95,11 @@ impl CssColor {
 
 /// Returns `true` if `raw` explicitly references CSS `currentcolor` (for deferred resolution).
 pub fn uses_current_color(raw: &str) -> bool {
-    raw.to_ascii_lowercase().contains("currentcolor")
+    raw.len() >= 12
+        && raw
+            .as_bytes()
+            .windows(12)
+            .any(|w| w.eq_ignore_ascii_case(b"currentcolor"))
 }
 
 /// Parses any CSS Color 4 expression, preserving `CssColor::CurrentColor` when standalone.
@@ -121,28 +125,6 @@ pub(super) fn split_once_top(s: &str, needle: char) -> Option<(&str, &str)> {
         }
     }
     None
-}
-
-pub(super) fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                out.push(s[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    let tail = s[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
 }
 
 /// Sorted W3C CSS Color 4 named color table (lowercase).

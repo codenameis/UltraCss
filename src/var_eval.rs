@@ -8,7 +8,6 @@ pub const MAX_VAR_DEPTH: usize = 32;
 
 /// High-bit tag distinguishing inline custom property names interned into [`StyleArena`].
 pub(crate) const INLINE_CUSTOM_NAME_BIT: u32 = 0x8000_0000;
-const INLINE_STACK_BIT: u32 = 0x4000_0000;
 
 /// Result of resolving `var()` references in a property value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,11 +23,9 @@ pub(crate) const fn is_css_ident_byte(b: u8) -> bool {
 }
 
 /// Expands CSS `var(--name[, fallback])` calls with exact cycle detection and quote safety.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn resolve_var_into(
     expr: &str,
     custom_pairs: &[CustomVarPair],
-    inline_named_customs: &[(String, String)],
     atoms: &AtomTable,
     arena: &StyleArena,
     out: &mut String,
@@ -81,7 +78,7 @@ pub(crate) fn resolve_var_into(
             let var_name = raw_name.trim();
 
             if let Some((stack_id, val_str)) =
-                lookup_custom_var(var_name, custom_pairs, inline_named_customs, atoms, arena)
+                lookup_custom_var(var_name, custom_pairs, atoms, arena)
             {
                 if active_stack.contains(&stack_id) {
                     return Err(CssError::VarCycle(var_name.to_owned()));
@@ -90,7 +87,6 @@ pub(crate) fn resolve_var_into(
                 let res = resolve_var_into(
                     val_str,
                     custom_pairs,
-                    inline_named_customs,
                     atoms,
                     arena,
                     out,
@@ -105,7 +101,6 @@ pub(crate) fn resolve_var_into(
                 let res = resolve_var_into(
                     fb.trim(),
                     custom_pairs,
-                    inline_named_customs,
                     atoms,
                     arena,
                     out,
@@ -131,7 +126,6 @@ pub(crate) fn resolve_var_into(
 fn lookup_custom_var<'a>(
     name: &str,
     custom_pairs: &[CustomVarPair],
-    inline_named_customs: &'a [(String, String)],
     atoms: &AtomTable,
     arena: &'a StyleArena,
 ) -> Option<(u32, &'a str)> {
@@ -139,19 +133,15 @@ fn lookup_custom_var<'a>(
         return None;
     }
     let atom_opt = atoms.get_id(name);
-    if let Some(pair) = custom_pairs.iter().rev().find(|p| {
-        Some(p.name_atom) == atom_opt
-            || ((p.name_atom & INLINE_CUSTOM_NAME_BIT) != 0
-                && arena.get_string(p.name_atom & !INLINE_CUSTOM_NAME_BIT) == name)
-    }) {
-        return Some((pair.name_atom, arena.get_string(pair.text_id)));
-    }
-    inline_named_customs
+    custom_pairs
         .iter()
-        .enumerate()
         .rev()
-        .find(|(_, (n, _))| n == name)
-        .map(|(idx, (_, v))| (INLINE_STACK_BIT | (idx as u32), v.as_str()))
+        .find(|p| {
+            Some(p.name_atom) == atom_opt
+                || ((p.name_atom & INLINE_CUSTOM_NAME_BIT) != 0
+                    && arena.get_string(p.name_atom & !INLINE_CUSTOM_NAME_BIT) == name)
+        })
+        .map(|pair| (pair.name_atom, arena.get_string(pair.text_id)))
 }
 
 fn find_paren_end(src: &str, bytes: &[u8], open_idx: usize) -> Option<usize> {
@@ -227,28 +217,27 @@ fn split_var_args(inner: &str) -> (&str, Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::{VarResolveOutcome, resolve_var_into};
-    use crate::arena::StyleArena;
+    use crate::arena::{CustomVarPair, StyleArena};
     use crate::selector::AtomTable;
 
     #[test]
     fn var_eval_respects_ident_boundaries() {
         let mut atoms = AtomTable::new();
         let x_atom = atoms.intern("--x");
-        let _ = x_atom;
-        let arena = StyleArena::with_node_capacity(1);
+        let mut arena = StyleArena::with_node_capacity(1);
+        let text_id = arena.intern_string("12px").expect("intern");
         let mut out = String::new();
         let mut stack = Vec::new();
-        let ok_lit = resolve_var_into("myvar(--x)", &[], &[], &atoms, &arena, &mut out, &mut stack, 0)
+        let ok_lit = resolve_var_into("myvar(--x)", &[], &atoms, &arena, &mut out, &mut stack, 0)
             .expect("myvar(--x) should pass through literally");
         assert_eq!(ok_lit, VarResolveOutcome::Resolved);
         assert_eq!(out, "myvar(--x)");
 
         let mut out_subst = String::new();
-        let inline = vec![("--x".to_owned(), "12px".to_owned())];
+        let pairs = [CustomVarPair { name_atom: x_atom, text_id }];
         let ok_sub = resolve_var_into(
             "calc(var(--x) + 4px)",
-            &[],
-            &inline,
+            &pairs,
             &atoms,
             &arena,
             &mut out_subst,
@@ -262,7 +251,6 @@ mod tests {
         let mut out_missing = String::new();
         let iacvt = resolve_var_into(
             "red var(--missing)",
-            &[],
             &[],
             &atoms,
             &arena,

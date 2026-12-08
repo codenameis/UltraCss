@@ -1,9 +1,9 @@
-use crate::arena::{DAMAGE_CONTAINER, NodeStyleHandle, StyleArena};
+use crate::arena::{DAMAGE_CONTAINER, HANDLE_ID_MAX, NodeStyleHandle, StyleArena};
 use crate::error::CssError;
 use crate::i18n::{FontMetricsProvider, NoopFontMetrics};
 use crate::invalidation::{
     DomMutation, RestyleReport, collect_dirty_closure_with_scratch,
-    collect_mutations_closure_with_scratch,
+    collect_mutations_closure_with_scratch, next_epoch, push_unique_epoch,
 };
 use crate::media::MediaEnv;
 use crate::parser::Stylesheet;
@@ -14,6 +14,36 @@ use super::structural::{compute_topological_order, intern_ancestor_chain_for_par
 use super::{CascadeScratch, CascadeStats, RestyleBuffer, RestyleSummary};
 
 const MAX_CONTAINER_PASSES: usize = 2;
+const MAX_CONTAINER_SUBTREE_VISIT: usize = 1_048_576;
+
+#[inline]
+fn validate_node_id(nid: usize) -> Result<(), CssError> {
+    if nid > HANDLE_ID_MAX as usize {
+        return Err(CssError::ArenaCapacityExceeded {
+            arena: "handles",
+            limit: HANDLE_ID_MAX,
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn mutation_node_id(mutation: &DomMutation) -> usize {
+    match *mutation {
+        DomMutation::ClassChanged { node, .. }
+        | DomMutation::ClassDelta { node, .. }
+        | DomMutation::AttrChanged { node, .. }
+        | DomMutation::AttrDelta { node, .. }
+        | DomMutation::IdChanged { node, .. }
+        | DomMutation::PseudoChanged { node, .. }
+        | DomMutation::PseudoDelta { node, .. }
+        | DomMutation::InlineStyleChanged { node }
+        | DomMutation::InlineStyle { node }
+        | DomMutation::CustomVarOnly { node }
+        | DomMutation::TreeStructureChanged { node } => node,
+        DomMutation::Children { parent } => parent,
+    }
+}
 
 /// Cascading style resolver with O(N) topological pass, exact `AncestorChainId`, zero-`Arc` Rule Tree,
 /// 2-phase logical cascade, Kleene 3-valued `@container`, and zero-allocation steady-state restyle.
@@ -74,6 +104,12 @@ impl StyleEngine {
         E: ElementView<'a>,
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
+        if node_count > HANDLE_ID_MAX as usize + 1 {
+            return Err(CssError::ArenaCapacityExceeded {
+                arena: "handles",
+                limit: HANDLE_ID_MAX,
+            });
+        }
         self.diagnostics.clear();
         let media_mask = sheet.active_media_mask(env);
         let mut topo_state = vec![0u8; node_count];
@@ -139,6 +175,9 @@ impl StyleEngine {
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
         self.diagnostics.clear();
+        for &node_id in dirty_nodes {
+            validate_node_id(node_id)?;
+        }
         let media_mask = sheet.active_media_mask(env);
         let mut total_changed = [0u64; 8];
         self.scratch.chain_table.begin_pass();
@@ -224,7 +263,10 @@ impl StyleEngine {
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
         self.diagnostics.clear();
-        buf.clear();
+        for &seed in seeds {
+            validate_node_id(seed)?;
+        }
+        self.scratch.begin_restyle_buffer(buf);
         let media_mask = sheet.active_media_mask(env);
         collect_dirty_closure_with_scratch(
             seeds,
@@ -287,7 +329,10 @@ impl StyleEngine {
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
         self.diagnostics.clear();
-        buf.clear();
+        for mutation in mutations {
+            validate_node_id(mutation_node_id(mutation))?;
+        }
+        self.scratch.begin_restyle_buffer(buf);
         let media_mask = sheet.active_media_mask(env);
         let all_custom_only = !mutations.is_empty()
             && mutations
@@ -356,32 +401,19 @@ impl StyleEngine {
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
         self.diagnostics.clear();
-        buf.clear();
+        for &cid in changed_containers {
+            validate_node_id(cid)?;
+        }
+        self.scratch.begin_restyle_buffer(buf);
         let media_mask = sheet.active_media_mask(env);
         let mut total_summary = RestyleSummary::default();
 
-        self.scratch.dirty_seed_scratch.clear();
-        for &cid in changed_containers {
-            if let Some((c_elem, _)) = get_elem(cid) {
-                let mut child = c_elem.first_child();
-                while let Some(ch) = child {
-                    self.scratch.dirty_seed_scratch.push(ch.node_id() as usize);
-                    child = ch.next_sibling();
-                }
-            }
-        }
-        let mut idx = 0usize;
-        while idx < self.scratch.dirty_seed_scratch.len() {
-            let nid = self.scratch.dirty_seed_scratch[idx];
-            idx += 1;
-            if let Some((el, _)) = get_elem(nid) {
-                let mut child = el.first_child();
-                while let Some(ch) = child {
-                    self.scratch.dirty_seed_scratch.push(ch.node_id() as usize);
-                    child = ch.next_sibling();
-                }
-            }
-        }
+        enqueue_container_descendants(
+            changed_containers,
+            &get_elem,
+            &mut self.scratch.invalidation_epoch_marks,
+            &mut self.scratch.dirty_seed_scratch,
+        );
 
         let mut pass = 0usize;
         while !self.scratch.dirty_seed_scratch.is_empty() && pass < MAX_CONTAINER_PASSES {
@@ -399,25 +431,26 @@ impl StyleEngine {
             )?;
             total_summary.restyled_count = buf.nodes.len();
             total_summary.union_damage |= pass_sum.union_damage;
-            total_summary.layout_damage |= pass_sum.layout_damage;
+            total_summary.layout_damage = (total_summary.union_damage & crate::arena::DAMAGE_LAYOUT) != 0;
             total_summary.composite_only = total_summary.union_damage == crate::arena::DAMAGE_COMPOSITE;
             total_summary.container_reruns = pass;
+            total_summary.compaction_recommended = pass_sum.compaction_recommended;
 
             if (pass_sum.union_damage & DAMAGE_CONTAINER) == 0 || pass >= MAX_CONTAINER_PASSES {
                 break;
             }
-            self.scratch.dirty_seed_scratch.clear();
+            self.scratch.topo_chain.clear();
             for rn in &buf.nodes {
-                if (rn.damage & DAMAGE_CONTAINER) != 0
-                    && let Some((c_elem, _)) = get_elem(rn.node_id)
-                {
-                    let mut ch = c_elem.first_child();
-                    while let Some(c) = ch {
-                        self.scratch.dirty_seed_scratch.push(c.node_id() as usize);
-                        ch = c.next_sibling();
-                    }
+                if (rn.damage & DAMAGE_CONTAINER) != 0 {
+                    self.scratch.topo_chain.push(rn.node_id);
                 }
             }
+            enqueue_container_descendants(
+                &self.scratch.topo_chain,
+                &get_elem,
+                &mut self.scratch.invalidation_epoch_marks,
+                &mut self.scratch.dirty_seed_scratch,
+            );
         }
         Ok(total_summary)
     }
@@ -471,6 +504,47 @@ impl StyleEngine {
         let mut buf = RestyleBuffer::default();
         self.restyle_containers_into(changed_containers, get_elem, sheet, env, arena, &mut buf)?;
         Ok(buffer_to_report(&buf))
+    }
+}
+
+fn enqueue_container_descendants<'a, E, F>(
+    container_roots: &[usize],
+    get_elem: &F,
+    epoch_marks: &mut Vec<u32>,
+    dirty_out: &mut Vec<usize>,
+) where
+    E: ElementView<'a>,
+    F: Fn(usize) -> Option<(E, Option<usize>)>,
+{
+    dirty_out.clear();
+    let epoch = next_epoch(epoch_marks);
+    let mut steps = 0usize;
+    for &cid in container_roots {
+        if let Some((c_elem, _)) = get_elem(cid) {
+            let mut child = c_elem.first_child();
+            while let Some(ch) = child
+                && steps < MAX_CONTAINER_SUBTREE_VISIT
+            {
+                steps += 1;
+                push_unique_epoch(ch.node_id() as usize, epoch_marks, epoch, dirty_out);
+                child = ch.next_sibling();
+            }
+        }
+    }
+    let mut idx = 0usize;
+    while idx < dirty_out.len() && steps < MAX_CONTAINER_SUBTREE_VISIT {
+        let nid = dirty_out[idx];
+        idx += 1;
+        if let Some((el, _)) = get_elem(nid) {
+            let mut child = el.first_child();
+            while let Some(ch) = child
+                && steps < MAX_CONTAINER_SUBTREE_VISIT
+            {
+                steps += 1;
+                push_unique_epoch(ch.node_id() as usize, epoch_marks, epoch, dirty_out);
+                child = ch.next_sibling();
+            }
+        }
     }
 }
 

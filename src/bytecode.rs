@@ -233,7 +233,7 @@ pub(crate) struct PoolCheckpoint {
 
 #[derive(Clone, Debug, Default)]
 pub struct DeclarationPool {
-    pub words: Vec<u32>,
+    pub(crate) words: Vec<u32>,
     pub(crate) text: Vec<u8>,
     pub(crate) linear_calcs: Vec<LinearCalc>,
 }
@@ -241,6 +241,11 @@ pub struct DeclarationPool {
 impl DeclarationPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u32] {
+        &self.words
     }
 
     #[inline]

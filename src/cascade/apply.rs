@@ -55,7 +55,6 @@ pub(crate) fn apply_cascade(
 ) -> Result<(u32, u32, bool), CssError> {
     scratch.custom_pairs.clear();
     scratch.custom_history.clear();
-    scratch.inline_named_resolved.clear();
     let parent_env_id = inherit_src_inh.custom_env_id;
     scratch
         .custom_pairs
@@ -100,22 +99,24 @@ pub(crate) fn apply_cascade(
 
         if entry.is_inline {
             for idx in 0..scratch.inline_named_raw.len() {
-                if scratch.inline_named_raw[idx].2 != entry.imp_pass {
+                let span = scratch.inline_named_raw[idx];
+                if span.important != entry.imp_pass {
                     continue;
                 }
-                let raw_name = scratch.inline_named_raw[idx].0.as_str();
+                let raw_name = scratch.inline_pool.text_slice(span.name_off, span.name_len);
                 let name_atom = if let Some(atom) = sheet.atoms.get_id(raw_name) {
                     atom
                 } else {
                     INLINE_CUSTOM_NAME_BIT | arena.intern_string(raw_name)?
                 };
+                let raw_val = scratch.inline_pool.text_slice(span.val_off, span.val_len);
                 apply_custom_var_override(
                     &mut scratch.custom_pairs,
                     &mut scratch.custom_history,
                     parent_env_id,
                     entry,
                     name_atom,
-                    scratch.inline_named_raw[idx].1.as_str(),
+                    raw_val,
                     arena,
                 )?;
             }
@@ -173,6 +174,7 @@ pub(crate) fn apply_cascade(
         container_h_px: cq_dims.height,
         container_inline_px: cq_dims.inline,
         container_block_px: cq_dims.block,
+        pct_base_px: Some(parent_fs),
     };
     let parent_color = extract_color(&parent_inh);
     let mut used_cq_runtime = false;
@@ -210,12 +212,6 @@ pub(crate) fn apply_cascade(
         }
         len
     };
-    let provided_metrics = metrics.metrics(
-        &fam_buf[..fam_len],
-        elem_fs,
-        elem_weight,
-        early_wm_key.is_vertical(),
-    );
     let mut elem_metrics = resolve_font_metrics(
         metrics,
         &fam_buf[..fam_len],
@@ -248,8 +244,8 @@ pub(crate) fn apply_cascade(
         container_h_px: cq_dims.height,
         container_inline_px: cq_dims.inline,
         container_block_px: cq_dims.block,
+        pct_base_px: Some(elem_fs),
     };
-    let _ = &provided_metrics;
     evaluate_property_pass(
         scratch,
         diagnostics,
@@ -282,6 +278,7 @@ pub(crate) fn apply_cascade(
     let elem_calc_ctx = CalcContext {
         elem_metrics,
         root_metrics: mid_root_metrics,
+        pct_base_px: None,
         ..lh_calc_ctx
     };
     evaluate_property_pass(
@@ -590,7 +587,6 @@ fn apply_instruction(
         match resolve_var_into(
             raw,
             &scratch.custom_pairs,
-            &[],
             &sheet.atoms,
             arena,
             &mut scratch.var_buf_a,
@@ -661,7 +657,13 @@ fn apply_instruction(
                         cold_inh_dirty,
                     );
                 } else if GrammarId::from_u8(desc.grammar_id) == GrammarId::ShadowList {
-                    resolve_shadow_value(res_trimmed, calc_ctx, current_color, arena)?
+                    resolve_shadow_value(
+                        res_trimmed,
+                        calc_ctx,
+                        current_color,
+                        &mut scratch.shadow_scratch,
+                        arena,
+                    )?
                 } else {
                     parse_computed_checked(desc, res_trimmed, calc_ctx, current_color, arena)?
                 }
@@ -691,7 +693,13 @@ fn apply_instruction(
     } else if tag == ValueTag::RawSlice && GrammarId::from_u8(desc.grammar_id) == GrammarId::ShadowList
     {
         let off = extra.first().copied().unwrap_or(0);
-        resolve_shadow_value(text_pool.text_slice(off, payload), calc_ctx, current_color, arena)?
+        resolve_shadow_value(
+            text_pool.text_slice(off, payload),
+            calc_ctx,
+            current_color,
+            &mut scratch.shadow_scratch,
+            arena,
+        )?
     } else {
         eval_bytecode_checked(
             desc,

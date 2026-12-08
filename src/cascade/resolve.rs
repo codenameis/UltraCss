@@ -1,4 +1,4 @@
-use crate::arena::{NodeStyleHandle, RULE_NODE_UNSHARED, StyleArena};
+use crate::arena::{HANDLE_ID_MAX, NodeStyleHandle, RULE_NODE_UNSHARED, StyleArena};
 use crate::error::CssError;
 use crate::i18n::FontMetricsProvider;
 use crate::invalidation::MAX_INVALIDATION_DEPTH;
@@ -130,6 +130,7 @@ impl StyleEngine {
             layout_damage: (union_damage & crate::arena::DAMAGE_LAYOUT) != 0,
             composite_only: union_damage == crate::arena::DAMAGE_COMPOSITE,
             container_reruns,
+            compaction_recommended: arena.pressure().compaction_recommended,
         })
     }
 
@@ -153,6 +154,15 @@ impl StyleEngine {
         E: ElementView<'a>,
         F: Fn(usize) -> Option<(E, Option<usize>)>,
     {
+        if nid > HANDLE_ID_MAX as usize {
+            return Err(CssError::ArenaCapacityExceeded {
+                arena: "handles",
+                limit: HANDLE_ID_MAX,
+            });
+        }
+        let Some((elem, parent_id_opt)) = get_elem(nid) else {
+            return Ok(0);
+        };
         if nid >= self.scratch.restyle_epoch_marks.len() {
             self.scratch.restyle_epoch_marks.resize(nid + 1, 0);
         }
@@ -160,10 +170,6 @@ impl StyleEngine {
             return Ok(0);
         }
         self.scratch.restyle_epoch_marks[nid] = restyle_epoch;
-
-        let Some((elem, parent_id_opt)) = get_elem(nid) else {
-            return Ok(0);
-        };
         let old_inh_id = arena.handles.get(nid).map_or(0, |h| h.inherited_id());
         let parent_handle = parent_id_opt
             .and_then(|pid| arena.handles.get(pid).copied())
@@ -195,11 +201,27 @@ impl StyleEngine {
             None,
             &mut node_changed,
         )?;
-        buf.nodes.push(RestyledNode {
-            node_id: nid,
-            damage: node_damage,
-            changed_mask: node_changed,
-        });
+        if nid >= self.scratch.restyle_buf_slots.len() {
+            self.scratch.restyle_buf_slots.resize(nid + 1, (0, 0));
+        }
+        let buf_epoch = self.scratch.restyle_buf_epoch;
+        let slot_entry = &mut self.scratch.restyle_buf_slots[nid];
+        if buf_epoch != 0 && slot_entry.0 == buf_epoch {
+            if let Some(existing) = buf.nodes.get_mut(slot_entry.1 as usize) {
+                existing.damage |= node_damage;
+                for (dst, &src) in existing.changed_mask.iter_mut().zip(node_changed.iter()) {
+                    *dst |= src;
+                }
+            }
+        } else {
+            let slot_idx = buf.nodes.len() as u32;
+            *slot_entry = (buf_epoch, slot_idx);
+            buf.nodes.push(RestyledNode {
+                node_id: nid,
+                damage: node_damage,
+                changed_mask: node_changed,
+            });
+        }
 
         let new_inh_id = arena.handles.get(nid).map_or(0, |h| h.inherited_id());
         let root_fs_changed = elem.is_root()
@@ -374,15 +396,23 @@ impl StyleEngine {
             0
         };
 
-        if let Some(slot) = arena.handles.get_mut(node_id) {
-            *slot = NodeStyleHandle::try_new(
-                inh_id,
-                non_inh_id,
-                rn_id,
-                elem.pseudo_state().0,
-                damage,
-            )?;
+        if node_id >= arena.handles.len() {
+            let new_len = node_id
+                .checked_add(1)
+                .filter(|&n| n - 1 <= HANDLE_ID_MAX as usize)
+                .ok_or(CssError::ArenaCapacityExceeded {
+                    arena: "handles",
+                    limit: HANDLE_ID_MAX,
+                })?;
+            arena.handles.resize(new_len, NodeStyleHandle::default());
         }
+        arena.handles[node_id] = NodeStyleHandle::try_new(
+            inh_id,
+            non_inh_id,
+            rn_id,
+            elem.pseudo_state().0,
+            damage,
+        )?;
         Ok(damage)
     }
 
@@ -623,10 +653,10 @@ impl StyleEngine {
             );
             let inline_has_normal = has_pool_importance(&self.scratch.inline_pool, false)
                 || self.scratch.inline_customs.iter().any(|c| !c.important)
-                || self.scratch.inline_named_raw.iter().any(|c| !c.2);
+                || self.scratch.inline_named_raw.iter().any(|c| !c.important);
             let inline_has_imp = has_pool_importance(&self.scratch.inline_pool, true)
                 || self.scratch.inline_customs.iter().any(|c| c.important)
-                || self.scratch.inline_named_raw.iter().any(|c| c.2);
+                || self.scratch.inline_named_raw.iter().any(|c| c.important);
 
             if inline_has_normal {
                 let norm_pos = self

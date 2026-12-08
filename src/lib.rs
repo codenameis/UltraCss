@@ -20,9 +20,9 @@ pub mod values;
 pub(crate) mod var_eval;
 
 pub use arena::{
-    ColdInherited, ComputedStyleRef, DAMAGE_COMPOSITE, DAMAGE_CONTAINER, DAMAGE_LAYOUT, DAMAGE_NONE,
-    DAMAGE_PAINT, FontFamilyIter, HANDLE_ID_MAX, NodeStyleHandle, PseudoEntry, RULE_NODE_UNSHARED,
-    RuleTreeNode, ShadowSlice, StyleArena,
+    ArenaPressure, ColdInherited, ComputedStyleRef, DAMAGE_COMPOSITE, DAMAGE_CONTAINER,
+    DAMAGE_LAYOUT, DAMAGE_NONE, DAMAGE_PAINT, FontFamilyIter, HANDLE_ID_MAX, NodeStyleHandle,
+    ShadowSlice, StyleArena,
 };
 pub use cascade::{CascadeStats, StyleEngine, has_layout_damage, prop_causes_layout};
 pub use color::{CssColor, Rgba8};

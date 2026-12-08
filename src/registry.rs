@@ -149,6 +149,37 @@ pub const SG_COLD_BASE: u8 = 4;
 pub const SG_HOT_INH_I18N: u8 = 20;
 pub const SG_COLD_INH_SUBARENA: u8 = 21;
 
+/// Exhaustive storage class decoded once from a [`PropertyDescriptor`] to eliminate scattered
+/// raw-tag `match` arms across cascade, arena indexing, and diffing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StorageClass {
+    HotInhKw,
+    HotInhI18n,
+    HotNonInhKw,
+    HotInhScalar(u8),
+    HotNonInhScalar(u8),
+    ColdInh(u16),
+    ColdGroup { group: u8, inherited: bool },
+}
+
+impl PropertyDescriptor {
+    #[inline(always)]
+    pub(crate) const fn storage_class(&self) -> StorageClass {
+        match self.storage_group {
+            SG_HOT_INH_BITFIELD => StorageClass::HotInhKw,
+            SG_HOT_INH_I18N => StorageClass::HotInhI18n,
+            SG_HOT_NON_INH_BITFIELD => StorageClass::HotNonInhKw,
+            SG_HOT_INH_SCALAR => StorageClass::HotInhScalar(self.bit_width),
+            SG_HOT_NON_INH_SCALAR => StorageClass::HotNonInhScalar(self.bit_width),
+            SG_COLD_INH_SUBARENA => StorageClass::ColdInh(self.bit_offset),
+            sg => StorageClass::ColdGroup {
+                group: sg.saturating_sub(SG_COLD_BASE),
+                inherited: (self.flags & FLAG_INHERITED) != 0,
+            },
+        }
+    }
+}
+
 pub const SH_FOUR_SIDES: u8 = 0;
 pub const SH_TWO_AXIS: u8 = 1;
 pub const SH_BORDER_FULL: u8 = 2;
@@ -200,7 +231,7 @@ const MIX_MUL_A: u64 = 0x517C_C1B7_2722_0A95;
 const MIX_MUL_B: u64 = 0x94D0_49BB_1331_11EB;
 const MIX_FINAL: u64 = 0xBF58_476D_1CE4_E5B9;
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod generated {
     use super::{PropertyDescriptor, PropertyId, ShorthandDescriptor, VendorAliasDescriptor};
     include!(concat!(env!("OUT_DIR"), "/generated_tables.rs"));

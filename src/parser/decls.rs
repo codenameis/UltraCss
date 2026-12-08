@@ -1,7 +1,12 @@
+use alloc_std_cow::Cow;
+mod alloc_std_cow {
+    pub(super) use std::borrow::Cow;
+}
+
 use super::{
-    CustomDecl, RULE_FLAG_HAS_EARLY_PROPS, RULE_FLAG_HAS_IMPORTANT, RULE_FLAG_HAS_REVERT,
-    RULE_FLAG_USES_CQ_UNITS, RULE_FLAG_USES_LOGICAL, RULE_FLAG_USES_ROOT_FONT_UNITS,
-    RULE_FLAG_USES_VAR,
+    CustomDecl, InlineCustomSpan, RULE_FLAG_HAS_EARLY_PROPS, RULE_FLAG_HAS_IMPORTANT,
+    RULE_FLAG_HAS_REVERT, RULE_FLAG_USES_CQ_UNITS, RULE_FLAG_USES_LOGICAL,
+    RULE_FLAG_USES_ROOT_FONT_UNITS, RULE_FLAG_USES_VAR,
 };
 use crate::bytecode::{
     CssWide, DeclarationPool, RelLengthUnit, ValueTag, pack_header, unpack_header,
@@ -219,7 +224,7 @@ pub(crate) fn parse_inline_declarations(
     atoms: &AtomTable,
     pool: &mut DeclarationPool,
     custom_out: &mut Vec<CustomDecl>,
-    inline_named_customs: &mut Vec<(String, String, bool)>,
+    inline_named_customs: &mut Vec<InlineCustomSpan>,
     tok_buf: &mut Vec<Token>,
     diagnostics: &mut Vec<CssError>,
 ) {
@@ -272,7 +277,15 @@ pub(crate) fn parse_inline_declarations(
                     important,
                 });
             } else {
-                inline_named_customs.push((name.to_owned(), val.to_owned(), important));
+                let (name_off, name_len) = pool.push_text(name);
+                let (val_off, val_len) = pool.push_text(val);
+                inline_named_customs.push(InlineCustomSpan {
+                    name_off,
+                    name_len,
+                    val_off,
+                    val_len,
+                    important,
+                });
             }
             continue;
         }
@@ -317,25 +330,22 @@ pub(crate) fn split_declaration_with_tokens<'a>(
         return None;
     }
 
-    let tail_tokens: Vec<&Token> = tok_buf
-        .get(c_idx + 1..)?
+    let mut tail = tok_buf
+        .get(c_idx + 1..)
+        .unwrap_or(&[])
         .iter()
-        .filter(|t| t.kind != TokenKind::Whitespace)
-        .collect();
-    let (important, val_end) = if tail_tokens.len() >= 2 {
-        let bang = tail_tokens[tail_tokens.len() - 2];
-        let kw = tail_tokens[tail_tokens.len() - 1];
-        if bang.kind == TokenKind::Delim
-            && bang.slice(raw) == "!"
-            && kw.kind == TokenKind::Ident
-            && kw.slice(raw).eq_ignore_ascii_case("important")
+        .rev()
+        .filter(|t| t.kind != TokenKind::Whitespace);
+    let (important, val_end) = match (tail.next(), tail.next()) {
+        (Some(kw), Some(bang))
+            if bang.kind == TokenKind::Delim
+                && bang.slice(raw) == "!"
+                && kw.kind == TokenKind::Ident
+                && kw.slice(raw).eq_ignore_ascii_case("important") =>
         {
             (true, bang.start as usize)
-        } else {
-            (false, raw.len())
         }
-    } else {
-        (false, raw.len())
+        _ => (false, raw.len()),
     };
 
     let val = raw.get(colon_end..val_end)?.trim();
@@ -345,7 +355,10 @@ pub(crate) fn split_declaration_with_tokens<'a>(
     Some((name, val, important))
 }
 
-pub(super) fn strip_comments(src: &str) -> String {
+pub(super) fn strip_comments(src: &str) -> Cow<'_, str> {
+    if !src.contains("/*") {
+        return Cow::Borrowed(src);
+    }
     let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
     let mut i = 0usize;
@@ -388,7 +401,7 @@ pub(super) fn strip_comments(src: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 #[inline]

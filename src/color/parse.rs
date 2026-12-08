@@ -146,19 +146,34 @@ fn parse_rgb_channel(tok: &str) -> Option<u8> {
     }
 }
 
+fn split_comma_or_ws<const N: usize>(s: &str, comma: bool) -> ([&str; N], usize, bool) {
+    let mut out = [""; N];
+    let mut len = 0usize;
+    if comma {
+        for tok in s.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if len >= N {
+                return (out, len, true);
+            }
+            out[len] = tok;
+            len += 1;
+        }
+    } else {
+        for tok in s.split_whitespace() {
+            if len >= N {
+                return (out, len, true);
+            }
+            out[len] = tok;
+            len += 1;
+        }
+    }
+    (out, len, false)
+}
+
 fn parse_rgb_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = if color_part.contains(',') {
-        color_part
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        color_part.split_whitespace().collect()
-    };
-    if parts.len() < 3 {
+    let (parts, len, _) = split_comma_or_ws::<4>(color_part, color_part.contains(','));
+    if len < 3 {
         return None;
     }
     let r = parse_rgb_channel(parts[0])?;
@@ -166,8 +181,8 @@ fn parse_rgb_inner(inner: &str) -> Option<Rgba8> {
     let b = parse_rgb_channel(parts[2])?;
     let a = if let Some(sa) = slash_alpha {
         parse_alpha(sa)?
-    } else if let Some(a_str) = parts.get(3) {
-        parse_alpha(a_str)?
+    } else if len >= 4 {
+        parse_alpha(parts[3])?
     } else {
         u8::MAX
     };
@@ -193,16 +208,8 @@ fn parse_hue_deg(tok: &str) -> Option<f32> {
 fn parse_hsl_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = if color_part.contains(',') {
-        color_part
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        color_part.split_whitespace().collect()
-    };
-    if parts.len() < 3 {
+    let (parts, len, _) = split_comma_or_ws::<4>(color_part, color_part.contains(','));
+    if len < 3 {
         return None;
     }
     let h = parse_hue_deg(parts[0])? / 360.0;
@@ -210,8 +217,8 @@ fn parse_hsl_inner(inner: &str) -> Option<Rgba8> {
     let l = (parts[2].trim_end_matches('%').parse::<f32>().ok()? * 0.01).clamp(0.0, 1.0);
     let a = if let Some(sa) = slash_alpha {
         parse_alpha(sa)?
-    } else if let Some(a_str) = parts.get(3) {
-        parse_alpha(a_str)?
+    } else if len >= 4 {
+        parse_alpha(parts[3])?
     } else {
         u8::MAX
     };
@@ -253,8 +260,8 @@ fn parse_pct_or_num(tok: &str, pct_scale: f32) -> Option<f32> {
 fn parse_hwb_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 3 {
+    let (parts, len, overflow) = split_comma_or_ws::<3>(color_part, false);
+    if overflow || len != 3 {
         return None;
     }
     let h = parse_hue_deg(parts[0])?;
@@ -276,8 +283,8 @@ fn parse_hwb_inner(inner: &str) -> Option<Rgba8> {
 fn parse_lab_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 3 {
+    let (parts, len, overflow) = split_comma_or_ws::<3>(color_part, false);
+    if overflow || len != 3 {
         return None;
     }
     let l = parse_pct_or_num(parts[0], 100.0)?;
@@ -291,8 +298,8 @@ fn parse_lab_inner(inner: &str) -> Option<Rgba8> {
 fn parse_lch_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 3 {
+    let (parts, len, overflow) = split_comma_or_ws::<3>(color_part, false);
+    if overflow || len != 3 {
         return None;
     }
     let l = parse_pct_or_num(parts[0], 100.0)?;
@@ -306,8 +313,8 @@ fn parse_lch_inner(inner: &str) -> Option<Rgba8> {
 fn parse_oklab_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 3 {
+    let (parts, len, overflow) = split_comma_or_ws::<3>(color_part, false);
+    if overflow || len != 3 {
         return None;
     }
     let l = parse_pct_or_num(parts[0], 1.0)?;
@@ -321,8 +328,8 @@ fn parse_oklab_inner(inner: &str) -> Option<Rgba8> {
 fn parse_oklch_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 3 {
+    let (parts, len, overflow) = split_comma_or_ws::<3>(color_part, false);
+    if overflow || len != 3 {
         return None;
     }
     let l_val = parse_pct_or_num(parts[0], 1.0)?;
@@ -336,81 +343,77 @@ fn parse_oklch_inner(inner: &str) -> Option<Rgba8> {
 fn parse_color_fn_inner(inner: &str) -> Option<Rgba8> {
     let (color_part, slash_alpha) =
         split_once_top(inner, '/').map_or((inner, None), |(l, r)| (l, Some(r)));
-    let parts: Vec<&str> = color_part.split_whitespace().collect();
-    if parts.len() != 4 {
+    let (parts, len, overflow) = split_comma_or_ws::<4>(color_part, false);
+    if overflow || len != 4 {
         return None;
     }
-    let space = parts[0].to_ascii_lowercase();
+    let space = parts[0];
     let c0 = parse_pct_or_num(parts[1], 1.0)?;
     let c1 = parse_pct_or_num(parts[2], 1.0)?;
     let c2 = parse_pct_or_num(parts[3], 1.0)?;
     let alpha = slash_alpha.map_or(Some(u8::MAX), parse_alpha)?;
-    match space.as_str() {
-        "srgb" => Some(Rgba8::from_rgba(
+    if space.eq_ignore_ascii_case("srgb") {
+        Some(Rgba8::from_rgba(
             clamp_u8(c0 * U8_MAX_F32),
             clamp_u8(c1 * U8_MAX_F32),
             clamp_u8(c2 * U8_MAX_F32),
             alpha,
-        )),
-        "srgb-linear" => Some(linear_to_rgba8(c0, c1, c2, alpha)),
-        "display-p3" => {
-            let r = srgb_comp_to_linear(c0);
-            let g = srgb_comp_to_linear(c1);
-            let b = srgb_comp_to_linear(c2);
-            let lr = 1.224_940_2 * r - 0.224_940_18 * g;
-            let lg = -0.042_056_95 * r + 1.042_057 * g;
-            let lb = -0.019_637_55 * r - 0.078_636_04 * g + 1.098_273_6 * b;
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        "a98-rgb" => {
-            let lin = |v: f32| v.abs().powf(563.0 / 256.0).copysign(v);
-            let (r, g, b) = (lin(c0), lin(c1), lin(c2));
-            let lr = 1.398_359_2 * r - 0.398_359_2 * g;
-            let lg = g;
-            let lb = 0.042_938_3 * g + 0.957_061_7 * b;
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        "prophoto-rgb" => {
-            let lin = |v: f32| {
-                if v.abs() <= 16.0 / 512.0 {
-                    v / 16.0
-                } else {
-                    v.abs().powf(1.8).copysign(v)
-                }
-            };
-            let (r, g, b) = (lin(c0), lin(c1), lin(c2));
-            let lr = 2.034_369_5 * r - 0.727_634_67 * g - 0.306_734_83 * b;
-            let lg = -0.228_827_3 * r + 1.231_729_8 * g - 0.002_902_5 * b;
-            let lb = -0.008_558_4 * r - 0.015_327_3 * g + 1.023_885_7 * b;
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        "rec2020" => {
-            let lin = |v: f32| {
-                const A: f32 = 1.099_296_8;
-                const B: f32 = 0.018_053_97;
-                if v.abs() < 4.5 * B {
-                    v / 4.5
-                } else {
-                    ((v.abs() + (A - 1.0)) / A).powf(1.0 / 0.45).copysign(v)
-                }
-            };
-            let (r, g, b) = (lin(c0), lin(c1), lin(c2));
-            let lr = 1.660_491 * r - 0.587_641_1 * g - 0.072_849_86 * b;
-            let lg = -0.124_550_47 * r + 1.132_899_9 * g - 0.008_349_42 * b;
-            let lb = -0.018_150_76 * r - 0.100_578_9 * g + 1.118_729_7 * b;
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        "xyz" | "xyz-d65" => {
-            let [lr, lg, lb] = xyz_d65_to_linear_srgb(c0, c1, c2);
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        "xyz-d50" => {
-            let x65 = 0.955_473_4 * c0 - 0.023_098_54 * c1 + 0.063_259_31 * c2;
-            let y65 = -0.028_369_71 * c0 + 1.009_995_5 * c1 + 0.021_041_4 * c2;
-            let z65 = 0.012_314_01 * c0 - 0.020_507_696 * c1 + 1.330_365_9 * c2;
-            let [lr, lg, lb] = xyz_d65_to_linear_srgb(x65, y65, z65);
-            Some(linear_to_rgba8(lr, lg, lb, alpha))
-        }
-        _ => None,
+        ))
+    } else if space.eq_ignore_ascii_case("srgb-linear") {
+        Some(linear_to_rgba8(c0, c1, c2, alpha))
+    } else if space.eq_ignore_ascii_case("display-p3") {
+        let r = srgb_comp_to_linear(c0);
+        let g = srgb_comp_to_linear(c1);
+        let b = srgb_comp_to_linear(c2);
+        let lr = 1.224_940_2 * r - 0.224_940_18 * g;
+        let lg = -0.042_056_95 * r + 1.042_057 * g;
+        let lb = -0.019_637_55 * r - 0.078_636_04 * g + 1.098_273_6 * b;
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else if space.eq_ignore_ascii_case("a98-rgb") {
+        let lin = |v: f32| v.abs().powf(563.0 / 256.0).copysign(v);
+        let (r, g, b) = (lin(c0), lin(c1), lin(c2));
+        let lr = 1.398_359_2 * r - 0.398_359_2 * g;
+        let lg = g;
+        let lb = 0.042_938_3 * g + 0.957_061_7 * b;
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else if space.eq_ignore_ascii_case("prophoto-rgb") {
+        let lin = |v: f32| {
+            if v.abs() <= 16.0 / 512.0 {
+                v / 16.0
+            } else {
+                v.abs().powf(1.8).copysign(v)
+            }
+        };
+        let (r, g, b) = (lin(c0), lin(c1), lin(c2));
+        let lr = 2.034_369_5 * r - 0.727_634_67 * g - 0.306_734_83 * b;
+        let lg = -0.228_827_3 * r + 1.231_729_8 * g - 0.002_902_5 * b;
+        let lb = -0.008_558_4 * r - 0.015_327_3 * g + 1.023_885_7 * b;
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else if space.eq_ignore_ascii_case("rec2020") {
+        let lin = |v: f32| {
+            const A: f32 = 1.099_296_8;
+            const B: f32 = 0.018_053_97;
+            if v.abs() < 4.5 * B {
+                v / 4.5
+            } else {
+                ((v.abs() + (A - 1.0)) / A).powf(1.0 / 0.45).copysign(v)
+            }
+        };
+        let (r, g, b) = (lin(c0), lin(c1), lin(c2));
+        let lr = 1.660_491 * r - 0.587_641_1 * g - 0.072_849_86 * b;
+        let lg = -0.124_550_47 * r + 1.132_899_9 * g - 0.008_349_42 * b;
+        let lb = -0.018_150_76 * r - 0.100_578_9 * g + 1.118_729_7 * b;
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else if space.eq_ignore_ascii_case("xyz") || space.eq_ignore_ascii_case("xyz-d65") {
+        let [lr, lg, lb] = xyz_d65_to_linear_srgb(c0, c1, c2);
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else if space.eq_ignore_ascii_case("xyz-d50") {
+        let x65 = 0.955_473_4 * c0 - 0.023_098_54 * c1 + 0.063_259_31 * c2;
+        let y65 = -0.028_369_71 * c0 + 1.009_995_5 * c1 + 0.021_041_4 * c2;
+        let z65 = 0.012_314_01 * c0 - 0.020_507_696 * c1 + 1.330_365_9 * c2;
+        let [lr, lg, lb] = xyz_d65_to_linear_srgb(x65, y65, z65);
+        Some(linear_to_rgba8(lr, lg, lb, alpha))
+    } else {
+        None
     }
 }

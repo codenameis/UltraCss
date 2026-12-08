@@ -1,5 +1,5 @@
 use super::grammar_parse::{
-    has_balanced_tokens, is_border_style_kw, split_number_unit, split_top_level_ws,
+    for_each_top_level_ws, has_balanced_tokens, is_border_style_kw, split_number_unit,
 };
 use super::shorthand_visual::{expand_animation, expand_background, expand_font, expand_transition};
 use super::{compile_longhand, contains_var_call, parse_css_wide_code};
@@ -71,6 +71,20 @@ pub(crate) fn compile_shorthand(
     }
 }
 
+fn collect_ws_tokens<const N: usize>(s: &str) -> ([&str; N], usize, bool) {
+    let mut out = [""; N];
+    let mut len = 0usize;
+    let ok = for_each_top_level_ws(s, |tok| {
+        if len >= N {
+            return false;
+        }
+        out[len] = tok;
+        len += 1;
+        true
+    });
+    (out, len, !ok)
+}
+
 fn expand_four_sides(
     sid: ShorthandId,
     targets: &[u16],
@@ -78,11 +92,11 @@ fn expand_four_sides(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 4 {
+    let (parts, len, overflow) = collect_ws_tokens::<4>(v);
+    if overflow || len == 0 {
         return Err(invalid_shorthand(sid, v));
     }
-    let assigned = expand_four_list(&parts);
+    let assigned = expand_four_list(&parts[..len]);
     for (idx, &tid) in targets.iter().take(4).enumerate() {
         compile_longhand(PropertyId(tid), assigned[idx], important, pool)?;
     }
@@ -102,22 +116,34 @@ fn expand_border_radius(
     if slash_iter.next().is_some() || horiz_str.is_empty() {
         return Err(invalid_shorthand(sid, v));
     }
-    let h_parts = split_top_level_ws(horiz_str);
-    if h_parts.is_empty() || h_parts.len() > 4 {
+    let (h_parts, h_len, h_overflow) = collect_ws_tokens::<4>(horiz_str);
+    if h_overflow || h_len == 0 {
         return Err(invalid_shorthand(sid, v));
     }
-    let h_corners = expand_four_list(&h_parts);
+    let h_corners = expand_four_list(&h_parts[..h_len]);
     if let Some(vert_str) = vert_opt {
-        let v_parts = split_top_level_ws(vert_str);
-        if v_parts.is_empty() || v_parts.len() > 4 {
+        let (v_parts, v_len, v_overflow) = collect_ws_tokens::<4>(vert_str);
+        if v_overflow || v_len == 0 {
             return Err(invalid_shorthand(sid, v));
         }
-        let v_corners = expand_four_list(&v_parts);
+        let v_corners = expand_four_list(&v_parts[..v_len]);
         for (idx, &tid) in targets.iter().take(4).enumerate() {
-            if h_corners[idx] == v_corners[idx] {
-                compile_longhand(PropertyId(tid), h_corners[idx], important, pool)?;
+            let h = h_corners[idx];
+            let vc = v_corners[idx];
+            if h == vc {
+                compile_longhand(PropertyId(tid), h, important, pool)?;
+            } else if h.len() + 1 + vc.len() <= 128 {
+                let mut buf = [0u8; 128];
+                let hl = h.len();
+                let vl = vc.len();
+                buf[..hl].copy_from_slice(h.as_bytes());
+                buf[hl] = b' ';
+                buf[hl + 1..hl + 1 + vl].copy_from_slice(vc.as_bytes());
+                let pair = core::str::from_utf8(&buf[..hl + 1 + vl])
+                    .map_err(|_| invalid_shorthand(sid, v))?;
+                compile_longhand(PropertyId(tid), pair, important, pool)?;
             } else {
-                let pair = format!("{} {}", h_corners[idx], v_corners[idx]);
+                let pair = format!("{h} {vc}");
                 compile_longhand(PropertyId(tid), &pair, important, pool)?;
             }
         }
@@ -145,12 +171,12 @@ fn expand_two_axis(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 2 {
+    let (parts, len, overflow) = collect_ws_tokens::<2>(v);
+    if overflow || len == 0 {
         return Err(invalid_shorthand(sid, v));
     }
     let a = parts[0];
-    let b = parts.get(1).copied().unwrap_or(a);
+    let b = if len > 1 { parts[1] } else { a };
     for (idx, &tid) in targets.iter().enumerate() {
         let chosen = if idx % 2 == 0 { a } else { b };
         compile_longhand(PropertyId(tid), chosen, important, pool)?;
@@ -165,18 +191,20 @@ fn expand_border(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 3 {
+    let (parts, len, overflow) = collect_ws_tokens::<3>(v);
+    if overflow || len == 0 {
         return Err(invalid_shorthand(sid, v));
     }
     let mut w_tok: Option<&str> = None;
     let mut s_tok: Option<&str> = None;
     let mut c_tok: Option<&str> = None;
-    for tok in parts {
+    for &tok in &parts[..len] {
         if s_tok.is_none() && is_border_style_kw(tok) {
             s_tok = Some(tok);
         } else if w_tok.is_none()
-            && (matches!(tok.to_ascii_lowercase().as_str(), "thin" | "medium" | "thick")
+            && (tok.eq_ignore_ascii_case("thin")
+                || tok.eq_ignore_ascii_case("medium")
+                || tok.eq_ignore_ascii_case("thick")
                 || split_number_unit(tok).is_some_and(|(n, _)| n >= 0.0)
                 || contains_var_call(tok))
         {
@@ -211,11 +239,11 @@ fn expand_flex(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 3 || targets.len() < 3 {
+    let (parts, len, overflow) = collect_ws_tokens::<3>(v);
+    if overflow || len == 0 || targets.len() < 3 {
         return Err(invalid_shorthand(sid, v));
     }
-    let (grow, shrink, basis) = match parts.len() {
+    let (grow, shrink, basis) = match len {
         1 => {
             let p0 = parts[0];
             if p0.eq_ignore_ascii_case("none") {
@@ -253,28 +281,27 @@ fn expand_flex_flow(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 2 || targets.len() < 2 {
+    let (parts, len, overflow) = collect_ws_tokens::<2>(v);
+    if overflow || len == 0 || targets.len() < 2 {
         return Err(invalid_shorthand(sid, v));
     }
     let mut dir = "row";
     let mut wrap = "nowrap";
     let mut seen_dir = false;
     let mut seen_wrap = false;
-    for tok in parts {
+    for &tok in &parts[..len] {
         if !seen_wrap
-            && matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "nowrap" | "wrap" | "wrap-reverse"
-            )
+            && (tok.eq_ignore_ascii_case("nowrap")
+                || tok.eq_ignore_ascii_case("wrap")
+                || tok.eq_ignore_ascii_case("wrap-reverse"))
         {
             wrap = tok;
             seen_wrap = true;
         } else if !seen_dir
-            && matches!(
-                tok.to_ascii_lowercase().as_str(),
-                "row" | "row-reverse" | "column" | "column-reverse"
-            )
+            && (tok.eq_ignore_ascii_case("row")
+                || tok.eq_ignore_ascii_case("row-reverse")
+                || tok.eq_ignore_ascii_case("column")
+                || tok.eq_ignore_ascii_case("column-reverse"))
         {
             dir = tok;
             seen_dir = true;
@@ -316,12 +343,21 @@ fn expand_grid_area(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts: Vec<&str> = v.split('/').map(str::trim).collect();
-    if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+    let mut parts = [""; 4];
+    let mut len = 0usize;
+    for seg in v.split('/') {
+        let t = seg.trim();
+        if t.is_empty() || len >= 4 {
+            return Err(invalid_shorthand(sid, v));
+        }
+        parts[len] = t;
+        len += 1;
+    }
+    if len == 0 {
         return Err(invalid_shorthand(sid, v));
     }
     for (idx, &tid) in targets.iter().enumerate() {
-        let val_i = parts.get(idx).copied().unwrap_or("auto");
+        let val_i = if idx < len { parts[idx] } else { "auto" };
         compile_longhand(PropertyId(tid), val_i, important, pool)?;
     }
     Ok(())
@@ -360,15 +396,17 @@ fn expand_sequence(
     important: bool,
     pool: &mut DeclarationPool,
 ) -> Result<(), CssError> {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() {
-        return Err(invalid_shorthand(sid, v));
-    }
-    let mut used = vec![false; targets.len()];
-    for part in parts {
+    let mut count = 0usize;
+    let mut used = [0u64; 4];
+    let is_used = |u: &[u64; 4], i: usize| -> bool {
+        i < 256 && (u[i >> 6] & (1u64 << (i & 63))) != 0
+    };
+    let mut first_err: Option<CssError> = None;
+    let _ = for_each_top_level_ws(v, |part| {
+        count += 1;
         let mut matched_idx = None;
         for (ti, &tid) in targets.iter().enumerate() {
-            if used[ti] {
+            if ti >= 256 || is_used(&used, ti) {
                 continue;
             }
             let pid = PropertyId(tid);
@@ -385,7 +423,7 @@ fn expand_sequence(
         }
         if matched_idx.is_none() {
             for (ti, &tid) in targets.iter().enumerate() {
-                if used[ti] {
+                if ti >= 256 || is_used(&used, ti) {
                     continue;
                 }
                 let pid = PropertyId(tid);
@@ -398,13 +436,21 @@ fn expand_sequence(
             }
         }
         if let Some(ti) = matched_idx {
-            used[ti] = true;
+            used[ti >> 6] |= 1u64 << (ti & 63);
+            true
         } else {
-            return Err(invalid_shorthand(sid, v));
+            first_err = Some(invalid_shorthand(sid, v));
+            false
         }
+    });
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if count == 0 {
+        return Err(invalid_shorthand(sid, v));
     }
     for (ti, &tid) in targets.iter().enumerate() {
-        if !used[ti] {
+        if !is_used(&used, ti) {
             let pid = PropertyId(tid);
             compile_longhand(pid, initial_value_str(pid), important, pool)?;
         }

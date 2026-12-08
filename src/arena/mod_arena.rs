@@ -1,11 +1,7 @@
 use crate::calc::CalcContext;
 use crate::color::Rgba8;
 use crate::i18n::FontMetrics;
-use crate::registry::{
-    FLAG_INHERITED, GrammarId, PROP_BOX_SHADOW, PropertyId, SG_COLD_BASE,
-    SG_COLD_INH_SUBARENA, SG_HOT_INH_BITFIELD, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR,
-    SG_HOT_NON_INH_BITFIELD, SG_HOT_NON_INH_SCALAR, descriptor, initial_value_str,
-};
+use crate::registry::{GrammarId, PROP_BOX_SHADOW, PropertyId, StorageClass, descriptor, initial_value_str};
 use crate::values::serialize_computed_value_with_shadows;
 use crate::values::{ComputedValue, ShadowLayer, parse_computed_value};
 
@@ -25,6 +21,17 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<StyleArena>();
 };
+
+/// Memory compaction pressure snapshot reported by [`StyleArena::pressure`] for host-scheduled GC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaPressure {
+    pub live_nodes: usize,
+    pub total_slab_entries: usize,
+    pub compaction_recommended: bool,
+}
+
+const COMPACTION_MIN_SLAB_ENTRIES: usize = 4096;
+const COMPACTION_RATIO_FACTOR: usize = 8;
 
 /// Sparse hash-consed style arena holding deduplicated Hot, Cold, CustomEnv, RuleTree, Shadow,
 /// FontFamily, String, and pseudo-element records behind 12-byte [`NodeStyleHandle`]s.
@@ -317,41 +324,40 @@ impl StyleArena {
         let Some(desc) = descriptor(pid) else {
             return ComputedValue::Auto;
         };
-        match desc.storage_group {
-            SG_HOT_INH_BITFIELD | SG_HOT_INH_I18N => {
+        match desc.storage_class() {
+            StorageClass::HotInhKw | StorageClass::HotInhI18n => {
                 let Some(rec) = self.hot_inherited.get(inh_id as usize) else {
                     return ComputedValue::Keyword(0);
                 };
                 ComputedValue::Keyword(rec.get_keyword(desc))
             }
-            SG_HOT_NON_INH_BITFIELD => {
+            StorageClass::HotNonInhKw => {
                 let Some(rec) = self.hot_non_inherited.get(non_inh_id as usize) else {
                     return ComputedValue::Keyword(0);
                 };
                 ComputedValue::Keyword(rec.get_keyword(desc))
             }
-            SG_HOT_INH_SCALAR => self
+            StorageClass::HotInhScalar(slot) => self
                 .hot_inherited
                 .get(inh_id as usize)
-                .and_then(|rec| self.get_inh_scalar(rec, desc.bit_width as usize))
+                .and_then(|rec| self.get_inh_scalar(rec, slot as usize))
                 .unwrap_or(ComputedValue::Auto),
-            SG_HOT_NON_INH_SCALAR => self
+            StorageClass::HotNonInhScalar(slot) => self
                 .hot_non_inherited
                 .get(non_inh_id as usize)
-                .and_then(|rec| self.get_non_inh_scalar(rec, desc.bit_width as usize))
+                .and_then(|rec| self.get_non_inh_scalar(rec, slot as usize))
                 .unwrap_or(ComputedValue::Auto),
-            SG_COLD_INH_SUBARENA => {
+            StorageClass::ColdInh(slot) => {
                 let cid = self
                     .hot_inherited
                     .get(inh_id as usize)
                     .map_or(0, |r| r.cold_inh_id);
                 self.get_cold_inherited(cid)
-                    .get_slot(desc.bit_offset as usize)
+                    .get_slot(slot as usize)
                     .unwrap_or(ComputedValue::Normal)
             }
-            sg => {
-                let group = sg.saturating_sub(SG_COLD_BASE) as usize;
-                let (mask, off) = if (desc.flags & FLAG_INHERITED) != 0 {
+            StorageClass::ColdGroup { group, inherited } => {
+                let (mask, off) = if inherited {
                     self.hot_inherited
                         .get(inh_id as usize)
                         .map_or((0, 0), |r| (r.cold_active_mask, r.cold_pool_offset))
@@ -360,7 +366,7 @@ impl StyleArena {
                         .get(non_inh_id as usize)
                         .map_or((0, 0), |r| (r.cold_active_mask, r.cold_pool_offset))
                 };
-                if let Some(cv) = self.read_cold_value(mask, off, group, desc.bit_offset) {
+                if let Some(cv) = self.read_cold_value(mask, off, group as usize, desc.bit_offset) {
                     return cv;
                 }
                 let init_str = initial_value_str(pid);
@@ -397,7 +403,7 @@ impl StyleArena {
         let Some(desc) = descriptor(PROP_BOX_SHADOW) else {
             return ShadowSlice::Empty;
         };
-        let Some(group) = desc.storage_group.checked_sub(SG_COLD_BASE) else {
+        let StorageClass::ColdGroup { group, .. } = desc.storage_class() else {
             return ShadowSlice::Empty;
         };
         match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group as usize, desc.bit_offset) {
@@ -418,8 +424,10 @@ impl StyleArena {
     pub fn box_shadow(&self, non_inh_id: u32) -> Option<ShadowLayer> {
         let rec = self.hot_non_inherited.get(non_inh_id as usize)?;
         let desc = descriptor(PROP_BOX_SHADOW)?;
-        let group = desc.storage_group.checked_sub(SG_COLD_BASE)? as usize;
-        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group, desc.bit_offset)? {
+        let StorageClass::ColdGroup { group, .. } = desc.storage_class() else {
+            return None;
+        };
+        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group as usize, desc.bit_offset)? {
             ComputedValue::Shadow(layer) => Some(layer),
             ComputedValue::ShadowList(id) => self.get_shadow_list(id).first().copied(),
             ComputedValue::InternedText(tid) => {
@@ -431,6 +439,26 @@ impl StyleArena {
 
     pub fn box_shadow_layers(&self, non_inh_id: u32) -> ShadowSlice<'_> {
         self.box_shadow_slice(non_inh_id)
+    }
+
+    /// Returns an O(1) allocation-free compaction telemetry snapshot so callers can trigger
+    /// [`StyleArena::compact_live`] safely between frames or on route transitions.
+    #[inline]
+    pub fn pressure(&self) -> ArenaPressure {
+        let live_nodes = self.handles.len();
+        let total_slab_entries = self.hot_inherited.len()
+            + self.hot_non_inherited.len()
+            + self.string_spans.len()
+            + self.custom_envs.len()
+            + self.shadow_spans.len()
+            + self.rule_nodes.len();
+        let compaction_recommended = total_slab_entries >= COMPACTION_MIN_SLAB_ENTRIES
+            && total_slab_entries > live_nodes.saturating_mul(COMPACTION_RATIO_FACTOR);
+        ArenaPressure {
+            live_nodes,
+            total_slab_entries,
+            compaction_recommended,
+        }
     }
 
     pub fn compact_live(&mut self) {

@@ -3,8 +3,8 @@ use crate::color::{CssColor, Rgba8};
 use crate::i18n::logical::WritingModeKey;
 use crate::registry::{
     DESCRIPTORS, FLAG_INHERITED, HOT_INH_KW_WORDS, HOT_INH_SCALAR_COUNT, HOT_NON_INH_KW_WORDS,
-    HOT_NON_INH_SCALAR_COUNT, PropertyDescriptor, PropertyId, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR,
-    SG_HOT_NON_INH_SCALAR, i18n_bits, initial_value_str,
+    HOT_NON_INH_SCALAR_COUNT, PropertyDescriptor, PropertyId, StorageClass, i18n_bits,
+    initial_value_str,
 };
 use crate::values::{ComputedValue, parse_computed_value};
 
@@ -24,6 +24,7 @@ pub(crate) const KIND_COLOR_RGBA: u8 = 5;
 pub(crate) const KIND_CURRENT_COLOR: u8 = 6;
 pub(crate) const KIND_AUTO_NONE_NORM: u8 = 7;
 pub(crate) const KIND_LENGTH_PCT: u8 = 8;
+pub(crate) const KIND_INTERNED_TEXT: u8 = 9;
 
 #[inline(always)]
 pub(crate) fn get_scalar_kind(words: &[u64], slot: usize) -> u8 {
@@ -130,11 +131,11 @@ impl Default for HotInherited {
                 continue;
             }
             let pid = PropertyId(pid_raw as u16);
-            if desc.storage_group == SG_HOT_INH_SCALAR
+            if let StorageClass::HotInhScalar(slot) = desc.storage_class()
                 && let Some(cv) =
                     parse_computed_value(desc, initial_value_str(pid), &ctx, Rgba8::BLACK, &mut |_| 0)
             {
-                s.set_scalar(desc.bit_width as usize, cv);
+                s.set_scalar(slot as usize, cv);
             }
         }
         s
@@ -144,7 +145,7 @@ impl Default for HotInherited {
 impl HotInherited {
     #[inline(always)]
     pub fn get_keyword(&self, desc: &PropertyDescriptor) -> u16 {
-        if desc.storage_group == SG_HOT_INH_I18N {
+        if matches!(desc.storage_class(), StorageClass::HotInhI18n) {
             read_i18n_field(self.i18n_bits, desc)
         } else {
             read_kw_bits(&self.keywords, desc)
@@ -153,7 +154,7 @@ impl HotInherited {
 
     #[inline(always)]
     pub fn set_keyword(&mut self, desc: &PropertyDescriptor, val: u16) {
-        if desc.storage_group == SG_HOT_INH_I18N {
+        if matches!(desc.storage_class(), StorageClass::HotInhI18n) {
             write_i18n_field(&mut self.i18n_bits, desc, val);
         } else {
             write_kw_bits(&mut self.keywords, desc, val);
@@ -218,11 +219,11 @@ impl Default for HotNonInherited {
                 continue;
             }
             let pid = PropertyId(pid_raw as u16);
-            if desc.storage_group == SG_HOT_NON_INH_SCALAR
+            if let StorageClass::HotNonInhScalar(slot) = desc.storage_class()
                 && let Some(cv) =
                     parse_computed_value(desc, initial_value_str(pid), &ctx, Rgba8::BLACK, &mut |_| 0)
             {
-                s.set_scalar(desc.bit_width as usize, cv);
+                s.set_scalar(slot as usize, cv);
             }
         }
         s
@@ -272,6 +273,7 @@ pub(crate) fn encode_scalar(val: ComputedValue) -> Option<(u8, u32)> {
         ComputedValue::NoneVal => Some((KIND_AUTO_NONE_NORM, 1)),
         ComputedValue::Normal => Some((KIND_AUTO_NONE_NORM, 2)),
         ComputedValue::Ratio(a, b) => Some((KIND_NUMBER, (a / b.max(1e-5)).to_bits())),
+        ComputedValue::InternedText(tid) => Some((KIND_INTERNED_TEXT, tid)),
         _ => None,
     }
 }
@@ -291,6 +293,7 @@ pub(crate) fn decode_scalar(kind: u8, raw: u32) -> Option<ComputedValue> {
             1 => Some(ComputedValue::NoneVal),
             _ => Some(ComputedValue::Normal),
         },
+        KIND_INTERNED_TEXT => Some(ComputedValue::InternedText(raw)),
         _ => None,
     }
 }

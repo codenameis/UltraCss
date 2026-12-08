@@ -1,4 +1,4 @@
-use crate::calc::{CalcContext, convert_length_unit, eval_length_math};
+use crate::calc::{CalcContext, MathEval, convert_length_unit, eval_length_math_outcome};
 use crate::color::{Rgba8, parse_css_color, parse_css_color_with_current, uses_current_color};
 
 const CSS_PI: f32 = core::f32::consts::PI;
@@ -82,8 +82,7 @@ pub(crate) fn has_balanced_tokens(v: &str) -> bool {
     in_quote.is_none() && paren == 0 && bracket == 0
 }
 
-pub fn split_top_level_ws(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+pub(crate) fn for_each_top_level_ws<'a>(s: &'a str, mut on_tok: impl FnMut(&'a str) -> bool) -> bool {
     let mut depth_paren = 0usize;
     let mut depth_bracket = 0usize;
     let mut start: Option<usize> = None;
@@ -128,8 +127,9 @@ pub fn split_top_level_ws(s: &str) -> Vec<&str> {
                 b if b.is_ascii_whitespace() && depth_paren == 0 && depth_bracket == 0 => {
                     if let Some(st) = start.take()
                         && let Some(slice) = s.get(st..idx)
+                        && !on_tok(slice)
                     {
-                        out.push(slice);
+                        return false;
                     }
                 }
                 _ => {
@@ -147,14 +147,23 @@ pub fn split_top_level_ws(s: &str) -> Vec<&str> {
     }
     if let Some(st) = start
         && let Some(tail) = s.get(st..)
+        && !on_tok(tail)
     {
-        out.push(tail);
+        return false;
     }
+    true
+}
+
+pub fn split_top_level_ws(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let _ = for_each_top_level_ws(s, |tok| {
+        out.push(tok);
+        true
+    });
     out
 }
 
-pub(crate) fn split_top_level_comma(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+pub(crate) fn for_each_top_level_comma<'a>(s: &'a str, mut on_seg: impl FnMut(&'a str) -> bool) -> bool {
     let mut depth_paren = 0usize;
     let mut depth_bracket = 0usize;
     let mut in_quote: Option<u8> = None;
@@ -179,8 +188,10 @@ pub(crate) fn split_top_level_comma(s: &str) -> Vec<&str> {
                 b'[' => depth_bracket += 1,
                 b']' => depth_bracket = depth_bracket.saturating_sub(1),
                 b',' if depth_paren == 0 && depth_bracket == 0 => {
-                    if let Some(seg) = s.get(start..i) {
-                        out.push(seg.trim());
+                    if let Some(seg) = s.get(start..i)
+                        && !on_seg(seg.trim())
+                    {
+                        return false;
                     }
                     start = i + 1;
                 }
@@ -193,9 +204,20 @@ pub(crate) fn split_top_level_comma(s: &str) -> Vec<&str> {
             1
         };
     }
-    if let Some(tail) = s.get(start..) {
-        out.push(tail.trim());
+    if let Some(tail) = s.get(start..)
+        && !on_seg(tail.trim())
+    {
+        return false;
     }
+    true
+}
+
+pub(crate) fn split_top_level_comma(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let _ = for_each_top_level_comma(s, |seg| {
+        out.push(seg);
+        true
+    });
     out
 }
 
@@ -242,13 +264,15 @@ pub fn split_number_unit(s: &str) -> Option<(f32, &str)> {
 }
 
 pub(crate) fn contains_math_fn(s: &str) -> bool {
-    let low = s.trim().to_ascii_lowercase();
+    let t = s.trim();
     for prefix in [
         "calc(", "min(", "max(", "clamp(", "abs(", "sign(", "round(", "mod(", "rem(", "sin(",
         "cos(", "tan(", "asin(", "acos(", "atan(", "atan2(", "pow(", "sqrt(", "hypot(", "log(",
         "exp(",
     ] {
-        if low.starts_with(prefix) {
+        if t.len() >= prefix.len()
+            && t.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
             return true;
         }
     }
@@ -256,26 +280,26 @@ pub(crate) fn contains_math_fn(s: &str) -> bool {
 }
 
 pub(crate) fn is_border_style_kw(tok: &str) -> bool {
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "none"
-            | "hidden"
-            | "dotted"
-            | "dashed"
-            | "solid"
-            | "double"
-            | "groove"
-            | "ridge"
-            | "inset"
-            | "outset"
-    )
+    tok.eq_ignore_ascii_case("none")
+        || tok.eq_ignore_ascii_case("hidden")
+        || tok.eq_ignore_ascii_case("dotted")
+        || tok.eq_ignore_ascii_case("dashed")
+        || tok.eq_ignore_ascii_case("solid")
+        || tok.eq_ignore_ascii_case("double")
+        || tok.eq_ignore_ascii_case("groove")
+        || tok.eq_ignore_ascii_case("ridge")
+        || tok.eq_ignore_ascii_case("inset")
+        || tok.eq_ignore_ascii_case("outset")
 }
 
 pub(crate) fn is_timing_kw(tok: &str) -> bool {
-    matches!(
-        tok.to_ascii_lowercase().as_str(),
-        "ease" | "linear" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
-    )
+    tok.eq_ignore_ascii_case("ease")
+        || tok.eq_ignore_ascii_case("linear")
+        || tok.eq_ignore_ascii_case("ease-in")
+        || tok.eq_ignore_ascii_case("ease-out")
+        || tok.eq_ignore_ascii_case("ease-in-out")
+        || tok.eq_ignore_ascii_case("step-start")
+        || tok.eq_ignore_ascii_case("step-end")
 }
 
 pub(crate) fn is_valid_font_weight_num(n: f32) -> bool {
@@ -284,21 +308,27 @@ pub(crate) fn is_valid_font_weight_num(n: f32) -> bool {
 
 pub(crate) fn parse_angle_deg(v: &str) -> Option<f32> {
     let (n, unit) = split_number_unit(v)?;
-    match unit.to_ascii_lowercase().as_str() {
-        "" | "deg" => Some(n),
-        "rad" => Some(n * (180.0 / CSS_PI)),
-        "turn" => Some(n * TURN_TO_DEG),
-        "grad" => Some(n * GRAD_TO_DEG),
-        _ => None,
+    if unit.is_empty() || unit.eq_ignore_ascii_case("deg") {
+        Some(n)
+    } else if unit.eq_ignore_ascii_case("rad") {
+        Some(n * (180.0 / CSS_PI))
+    } else if unit.eq_ignore_ascii_case("turn") {
+        Some(n * TURN_TO_DEG)
+    } else if unit.eq_ignore_ascii_case("grad") {
+        Some(n * GRAD_TO_DEG)
+    } else {
+        None
     }
 }
 
 pub(crate) fn parse_time_ms(v: &str) -> Option<f32> {
     let (n, unit) = split_number_unit(v)?;
-    match unit.to_ascii_lowercase().as_str() {
-        "ms" => Some(n),
-        "s" => Some(n * MS_PER_SECOND),
-        _ => None,
+    if unit.eq_ignore_ascii_case("ms") {
+        Some(n)
+    } else if unit.eq_ignore_ascii_case("s") {
+        Some(n * MS_PER_SECOND)
+    } else {
+        None
     }
 }
 
@@ -320,21 +350,23 @@ pub(super) fn is_valid_len_or_pct_tok(tok: &str) -> bool {
     if let Some((num, unit)) = split_number_unit(tok) {
         return unit == "%" || convert_length_unit(num, unit, &ctx).is_some();
     }
-    contains_math_fn(tok) && eval_length_math(tok, &ctx).is_some()
+    contains_math_fn(tok) && eval_length_math_outcome(tok, &ctx).is_some()
 }
 
 pub(crate) fn is_valid_corner_radius(v: &str) -> bool {
-    let parts = split_top_level_ws(v);
-    if parts.is_empty() || parts.len() > 2 {
-        return false;
-    }
-    parts.iter().all(|tok| {
+    let mut count = 0usize;
+    let ok = for_each_top_level_ws(v, |tok| {
+        count += 1;
+        if count > 2 {
+            return false;
+        }
         if let Some((n, u)) = split_number_unit(tok) {
             n >= 0.0 && (u == "%" || convert_length_unit(n, u, &CalcContext::default()).is_some())
         } else {
-            contains_math_fn(tok) && eval_length_math(tok, &CalcContext::default()).is_some()
+            contains_math_fn(tok) && eval_length_math_outcome(tok, &CalcContext::default()).is_some()
         }
-    })
+    });
+    ok && (1..=2).contains(&count)
 }
 
 fn parse_single_shadow_layer(
@@ -342,54 +374,56 @@ fn parse_single_shadow_layer(
     ctx: &CalcContext,
     current_color: Rgba8,
 ) -> Option<ShadowLayer> {
-    let parts = split_top_level_ws(layer_str);
-    if parts.is_empty() {
-        return None;
-    }
     let mut lengths = [0.0f32; MAX_SHADOW_LENGTHS];
     let mut len_count = 0usize;
     let mut color = Rgba8::from_rgba(0, 0, 0, DEFAULT_SHADOW_ALPHA);
     let mut has_color = false;
     let mut inset = false;
+    let mut tok_count = 0usize;
 
-    for tok in parts {
+    let ok = for_each_top_level_ws(layer_str, |tok| {
+        tok_count += 1;
         if tok.eq_ignore_ascii_case("inset") {
             if inset {
-                return None;
+                return false;
             }
             inset = true;
+            true
         } else if let Some(c) = if uses_current_color(tok) {
             parse_css_color_with_current(tok, current_color)
         } else {
             parse_css_color(tok)
         } {
             if has_color {
-                return None;
+                return false;
             }
             color = c.resolve(current_color);
             has_color = true;
+            true
         } else if let Some((num, unit)) = split_number_unit(tok)
             && !unit.eq_ignore_ascii_case("%")
             && let Some(px) = convert_length_unit(num, unit, ctx)
             && len_count < MAX_SHADOW_LENGTHS
         {
             if (len_count == 2) && px < 0.0 {
-                return None;
+                return false;
             }
             lengths[len_count] = px;
             len_count += 1;
+            true
         } else if contains_math_fn(tok)
-            && let Some(cv) = eval_length_math(tok, ctx)
+            && let Some(MathEval::Resolved(cv)) = eval_length_math_outcome(tok, ctx)
             && !cv.is_pct_only
             && len_count < MAX_SHADOW_LENGTHS
         {
             lengths[len_count] = cv.px;
             len_count += 1;
+            true
         } else {
-            return None;
+            false
         }
-    }
-    if len_count < MIN_SHADOW_LENGTHS {
+    });
+    if !ok || tok_count == 0 || len_count < MIN_SHADOW_LENGTHS {
         return None;
     }
     Some(ShadowLayer {
@@ -402,28 +436,56 @@ fn parse_single_shadow_layer(
     })
 }
 
+fn visit_shadow_layers(
+    v: &str,
+    ctx: &CalcContext,
+    current_color: Rgba8,
+    mut on_layer: impl FnMut(ShadowLayer),
+) -> bool {
+    let trimmed = v.trim();
+    if trimmed.is_empty() || !has_balanced_tokens(trimmed) {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return true;
+    }
+    let mut layer_count = 0usize;
+    let ok = for_each_top_level_comma(trimmed, |layer| {
+        if layer.is_empty() {
+            return false;
+        }
+        layer_count += 1;
+        let Some(parsed) = parse_single_shadow_layer(layer, ctx, current_color) else {
+            return false;
+        };
+        on_layer(parsed);
+        true
+    });
+    ok && layer_count > 0
+}
+
+pub(crate) fn validate_shadow_layers(v: &str, ctx: &CalcContext) -> bool {
+    visit_shadow_layers(v, ctx, Rgba8::BLACK, |_| {})
+}
+
+pub(crate) fn parse_shadow_layers_with_current_into(
+    v: &str,
+    ctx: &CalcContext,
+    current_color: Rgba8,
+    out: &mut Vec<ShadowLayer>,
+) -> bool {
+    out.clear();
+    visit_shadow_layers(v, ctx, current_color, |layer| out.push(layer))
+}
+
 /// Parses all CSS comma-separated shadow layers resolving `currentColor`, returning `None` if malformed.
 pub fn parse_shadow_layers_with_current(
     v: &str,
     ctx: &CalcContext,
     current_color: Rgba8,
 ) -> Option<Vec<ShadowLayer>> {
-    let trimmed = v.trim();
-    if trimmed.is_empty() || !has_balanced_tokens(trimmed) {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("none") {
-        return Some(Vec::new());
-    }
-    let layers = split_top_level_comma(trimmed);
-    if layers.is_empty() || layers.iter().any(|l| l.is_empty()) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(layers.len());
-    for layer in layers {
-        out.push(parse_single_shadow_layer(layer, ctx, current_color)?);
-    }
-    Some(out)
+    let mut out = Vec::new();
+    parse_shadow_layers_with_current_into(v, ctx, current_color, &mut out).then_some(out)
 }
 
 /// Parses all CSS comma-separated shadow layers strictly, returning `None` if malformed.
