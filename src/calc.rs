@@ -113,6 +113,11 @@ impl CalcPair {
     }
 
     #[inline]
+    fn is_scalar(self) -> bool {
+        !self.has_dim && !self.has_pct && !self.has_angle
+    }
+
+    #[inline]
     fn is_pure_pct(self) -> bool {
         self.has_pct && !self.has_dim && !self.has_angle
     }
@@ -201,10 +206,21 @@ pub fn eval_angle_math_deg(raw: &str, ctx: &CalcContext) -> Option<f32> {
 /// Evaluates a CSS math expression resolving strictly to a unitless scalar `<number>`.
 pub fn eval_pure_number_math(raw: &str, ctx: &CalcContext) -> Option<f32> {
     let val = eval_parsed_expr(raw, ctx)?;
-    if val.has_dim || val.has_pct || val.has_angle {
+    if !val.is_scalar() {
         return None;
     }
     val.num.is_finite().then_some(val.num)
+}
+
+/// Evaluates a CSS math expression resolving to `<number>` or `<percentage>` scaled by `pct_scale`,
+/// rejecting length and angle dimensions.
+pub fn eval_number_or_pct_math(raw: &str, ctx: &CalcContext, pct_scale: f32) -> Option<f32> {
+    let val = eval_parsed_expr(raw, ctx)?;
+    if val.has_dim || val.has_angle {
+        return None;
+    }
+    let out = if val.has_pct { val.pct * 0.01 * pct_scale } else { val.num };
+    out.is_finite().then_some(out)
 }
 
 /// Evaluates a CSS math expression to a unitless scalar number.
@@ -228,11 +244,7 @@ pub fn eval_number_math(raw: &str, ctx: &CalcContext) -> Option<f32> {
 
 #[inline]
 fn positive_or(val: f32, fallback: f32) -> f32 {
-    if val.is_finite() && val > 0.0 {
-        val
-    } else {
-        fallback
-    }
+    if val.is_finite() && val > 0.0 { val } else { fallback }
 }
 
 #[inline]
@@ -259,32 +271,13 @@ pub(crate) struct LinearBases {
 pub(crate) fn sanitize_linear_bases(ctx: &CalcContext) -> LinearBases {
     let root_fs = positive_or(ctx.root_font_px, DEFAULT_FONT_SIZE_PX);
     let elem_fs = positive_or(ctx.elem_font_px, DEFAULT_FONT_SIZE_PX);
-    let vw = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 {
-        ctx.viewport_w
-    } else {
-        0.0
-    };
-    let vh = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 {
-        ctx.viewport_h
-    } else {
-        0.0
-    };
+    let vw = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 { ctx.viewport_w } else { 0.0 };
+    let vh = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 { ctx.viewport_h } else { 0.0 };
     let cqw = non_neg_or(ctx.container_w_px, vw);
     let cqh = non_neg_or(ctx.container_h_px, vh);
     let cqi = non_neg_or(ctx.container_inline_px.or(ctx.container_w_px), vw);
     let cqb = non_neg_or(ctx.container_block_px.or(ctx.container_h_px), vh);
-    LinearBases {
-        root_fs,
-        elem_fs,
-        vw,
-        vh,
-        vmin: vw.min(vh),
-        vmax: vw.max(vh),
-        cqw,
-        cqh,
-        cqi,
-        cqb,
-    }
+    LinearBases { root_fs, elem_fs, vw, vh, vmin: vw.min(vh), vmax: vw.max(vh), cqw, cqh, cqi, cqb }
 }
 
 /// Resolves a compiled [`RelLengthUnit`] multiplier into CSS pixels using `ctx`.
@@ -592,13 +585,7 @@ impl<'a> Parser<'a> {
             }
             "sign" if args.len() == 1 => {
                 let v = args[0].domain_scalar(args[0].is_pure_pct(), self.ctx);
-                let s = if v > 0.0 {
-                    1.0
-                } else if v < 0.0 {
-                    -1.0
-                } else {
-                    0.0
-                };
+                let s = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
                 Some(CalcPair::scalar(s))
             }
             "mod" if args.len() == 2 => eval_stepped_pair(args[0], args[1], self.ctx, |av, bv| {
@@ -616,13 +603,13 @@ impl<'a> Parser<'a> {
             "tan" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct => {
                 Some(CalcPair::scalar(args[0].num.tan()))
             }
-            "asin" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+            "asin" if args.len() == 1 && args[0].is_scalar() => {
                 Some(CalcPair::angle(args[0].num.asin()))
             }
-            "acos" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+            "acos" if args.len() == 1 && args[0].is_scalar() => {
                 Some(CalcPair::angle(args[0].num.acos()))
             }
-            "atan" if args.len() == 1 && !args[0].has_dim && !args[0].has_pct && !args[0].has_angle => {
+            "atan" if args.len() == 1 && args[0].is_scalar() => {
                 Some(CalcPair::angle(args[0].num.atan()))
             }
             "atan2" if args.len() == 2 => {
@@ -636,8 +623,12 @@ impl<'a> Parser<'a> {
                         .atan2(args[1].domain_scalar(all_pct, self.ctx)),
                 ))
             }
-            "pow" if args.len() == 2 => Some(CalcPair::scalar(args[0].num.powf(args[1].num))),
-            "sqrt" if args.len() == 1 => Some(CalcPair::scalar(args[0].num.sqrt())),
+            "pow" if args.len() == 2 && args[0].is_scalar() && args[1].is_scalar() => {
+                Some(CalcPair::scalar(args[0].num.powf(args[1].num)))
+            }
+            "sqrt" if args.len() == 1 && args[0].is_scalar() => {
+                Some(CalcPair::scalar(args[0].num.sqrt()))
+            }
             "hypot" if !args.is_empty() => {
                 if !args.iter().all(|&a| a.same_domain(args[0])) {
                     return None;
@@ -659,15 +650,13 @@ impl<'a> Parser<'a> {
                     Some(wrap_like(args[0], r))
                 }
             }
-            "log" if (1..=2).contains(&args.len()) => {
-                let res = if args.len() == 2 {
-                    args[0].num.log(args[1].num)
-                } else {
-                    args[0].num.ln()
-                };
+            "log" if (1..=2).contains(&args.len()) && args.iter().all(|a| a.is_scalar()) => {
+                let res = if args.len() == 2 { args[0].num.log(args[1].num) } else { args[0].num.ln() };
                 Some(CalcPair::scalar(res))
             }
-            "exp" if args.len() == 1 => Some(CalcPair::scalar(args[0].num.exp())),
+            "exp" if args.len() == 1 && args[0].is_scalar() => {
+                Some(CalcPair::scalar(args[0].num.exp()))
+            }
             _ => None,
         }
     }

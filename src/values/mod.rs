@@ -9,7 +9,8 @@ mod validators;
 
 use crate::bytecode::{DeclarationPool, RelLengthUnit, ValueTag};
 use crate::calc::{
-    CalcContext, convert_length_unit, eval_length_math, eval_number_math, resolve_rel_length_unit,
+    CalcContext, convert_length_unit, eval_length_math, eval_pure_number_math,
+    resolve_rel_length_unit,
 };
 use crate::color::{
     ColorEvalContext, CssColor, Rgba8, parse_css_color, parse_css_color_with_ctx,
@@ -331,8 +332,19 @@ fn encode_literal_to_pool(
                 return Ok(());
             }
             if grammar_parse::contains_math_fn(v)
-                && eval_number_math(v, &CalcContext::default()).is_some()
+                && let Some(num) = eval_pure_number_math(v, &CalcContext::default())
             {
+                let valid = match grammar {
+                    GrammarId::FontWeight => grammar_parse::is_valid_font_weight_num(num),
+                    GrammarId::NumberOrKwList => num >= 0.0,
+                    _ => true,
+                };
+                if !valid {
+                    return Err(CssError::InvalidValue {
+                        property: property_name(pid).to_owned(),
+                        value: v.to_owned(),
+                    });
+                }
                 pool.push_text_ref(pid, important, ValueTag::RawSlice, v);
                 return Ok(());
             }
@@ -581,7 +593,14 @@ fn parse_computed_value_with_trust(
                 return Some(ComputedValue::Number(n));
             }
             if !v.contains(',') && grammar_parse::contains_math_fn(v) {
-                return eval_number_math(v, ctx).map(ComputedValue::Number);
+                let num = eval_pure_number_math(v, ctx)?;
+                if (matches!(grammar, GrammarId::FontWeight)
+                    && !grammar_parse::is_valid_font_weight_num(num))
+                    || (matches!(grammar, GrammarId::NumberOrKwList) && num < 0.0)
+                {
+                    return None;
+                }
+                return Some(ComputedValue::Number(num));
             }
             if matches!(grammar, GrammarId::NumberOrKwList)
                 && (trust_extended_grammar || validators::validate_number_or_kw_list(desc, v))

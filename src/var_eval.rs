@@ -80,6 +80,7 @@ pub(crate) fn resolve_var_into(
             let (raw_name, fallback) = split_var_args(inner);
             let var_name = raw_name.trim();
 
+            let mut need_fallback = true;
             if let Some((stack_id, val_str)) = lookup_custom_var(
                 var_name,
                 custom_pairs,
@@ -92,6 +93,7 @@ pub(crate) fn resolve_var_into(
                 if active_stack.contains(&stack_id) {
                     return Err(CssError::VarCycle(var_name.to_owned()));
                 }
+                let saved_len = out.len();
                 active_stack.push(stack_id);
                 let res = resolve_var_into(
                     val_str,
@@ -106,27 +108,32 @@ pub(crate) fn resolve_var_into(
                     depth + 1,
                 );
                 active_stack.pop();
-                if res? == VarResolveOutcome::InvalidAtComputedValueTime {
+                if res? == VarResolveOutcome::Resolved {
+                    need_fallback = false;
+                } else {
+                    out.truncate(saved_len);
+                }
+            }
+            if need_fallback {
+                if let Some(fb) = fallback {
+                    let res = resolve_var_into(
+                        fb.trim(),
+                        custom_pairs,
+                        inline_named_customs,
+                        atoms,
+                        registered_props,
+                        media_mask,
+                        arena,
+                        out,
+                        active_stack,
+                        depth + 1,
+                    )?;
+                    if res == VarResolveOutcome::InvalidAtComputedValueTime {
+                        return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
+                    }
+                } else {
                     return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
                 }
-            } else if let Some(fb) = fallback {
-                let res = resolve_var_into(
-                    fb.trim(),
-                    custom_pairs,
-                    inline_named_customs,
-                    atoms,
-                    registered_props,
-                    media_mask,
-                    arena,
-                    out,
-                    active_stack,
-                    depth + 1,
-                )?;
-                if res == VarResolveOutcome::InvalidAtComputedValueTime {
-                    return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
-                }
-            } else {
-                return Ok(VarResolveOutcome::InvalidAtComputedValueTime);
             }
             i = end + 1;
             continue;

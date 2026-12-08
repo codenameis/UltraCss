@@ -313,8 +313,12 @@ fn parse_single_shadow_layer(
         } else if contains_math_fn(tok)
             && let Some(cv) = eval_length_math(tok, ctx)
             && !cv.is_pct_only
+            && cv.pct.abs() <= FLOAT_ROUND_EPSILON
             && len_count < MAX_SHADOW_LENGTHS
         {
+            if (len_count == 2) && cv.px < 0.0 {
+                return None;
+            }
             lengths[len_count] = cv.px;
             len_count += 1;
         } else {

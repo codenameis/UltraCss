@@ -4,7 +4,7 @@ use super::grammar_parse::{
     split_number_unit, split_top_level_comma,
 };
 use super::parse_css_wide_code;
-use crate::calc::{CalcContext, convert_length_unit, eval_length_math, eval_number_math};
+use crate::calc::{CalcContext, convert_length_unit, eval_length_math, eval_pure_number_math};
 use crate::color::{ColorEvalContext, Rgba8, parse_css_color_with_ctx};
 use crate::registry::{GrammarId, PropertyDescriptor, find_keyword};
 use crate::tokenizer::{ascii_lower_buf, split_top_level_ws};
@@ -422,7 +422,7 @@ fn validate_number_list(v: &str) -> bool {
                         || p.eq_ignore_ascii_case("auto")
                         || p.eq_ignore_ascii_case("drop")
                         || is_valid_len_or_pct_tok(p)
-                        || (contains_math_fn(p) && eval_number_math(p, &CalcContext::default()).is_some())
+                        || (contains_math_fn(p) && eval_pure_number_math(p, &CalcContext::default()).is_some())
                 })
         })
 }
@@ -523,7 +523,7 @@ pub(crate) fn validate_number_or_kw_list(desc: &PropertyDescriptor, v: &str) -> 
                 && (find_keyword(desc, it).is_some()
                     || it.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0)
                     || (contains_math_fn(it)
-                        && eval_number_math(it, &CalcContext::default()).is_some_and(|n| n >= 0.0)))
+                        && eval_pure_number_math(it, &CalcContext::default()).is_some_and(|n| n >= 0.0)))
         })
 }
 

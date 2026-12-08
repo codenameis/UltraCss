@@ -7,7 +7,7 @@ use super::spaces::{
 use super::{
     ColorEvalContext, CssColor, Rgba8, lookup_named_color, split_once_top, split_top_level_commas,
 };
-use crate::calc::{CalcContext, eval_number_math};
+use crate::calc::{CalcContext, eval_number_or_pct_math};
 use crate::tokenizer::{ascii_lower_buf, split_top_level_ws};
 
 pub(super) fn parse_css_color_inner(raw: &str, ctx: ColorEvalContext) -> Option<CssColor> {
@@ -153,8 +153,7 @@ fn parse_alpha(tok: &str) -> Option<u8> {
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then(|| clamp_u8(v * U8_MAX_F32))
     } else {
-        eval_number_math(t, &CalcContext::default())
-            .filter(|v| v.is_finite())
+        eval_number_or_pct_math(t, &CalcContext::default(), 1.0)
             .map(|v| clamp_u8(v * U8_MAX_F32))
     }
 }
@@ -170,9 +169,7 @@ fn parse_rgb_channel(tok: &str) -> Option<u8> {
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then(|| clamp_u8(v))
     } else {
-        eval_number_math(t, &CalcContext::default())
-            .filter(|v| v.is_finite())
-            .map(clamp_u8)
+        eval_number_or_pct_math(t, &CalcContext::default(), U8_MAX_F32).map(clamp_u8)
     }
 }
 
@@ -296,7 +293,7 @@ fn parse_pct_or_num(tok: &str, pct_scale: f32) -> Option<f32> {
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then_some(v)
     } else {
-        eval_number_math(t, &CalcContext::default()).filter(|v| v.is_finite())
+        eval_number_or_pct_math(t, &CalcContext::default(), pct_scale)
     }
 }
 

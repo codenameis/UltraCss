@@ -384,67 +384,39 @@ fn matches_has_selector<'a, E: ElementView<'a>>(
             .any(|c| matches!(c.combinator_to_left, Combinator::Descendant | Combinator::Child));
 
     match leftmost {
-        Combinator::NextSibling => {
-            if sel.compound_count == 1 {
-                return anchor.next_sibling().is_some_and(check_candidate);
-            }
-            let mut stack = Vec::new();
-            let mut sib = anchor.next_sibling();
-            while let Some(s) = sib {
-                stack.push(s);
-                sib = s.next_sibling();
-            }
-            stack.reverse();
-            scan_has_stack(&mut stack, check_candidate, needs_descend)
+        Combinator::NextSibling if sel.compound_count == 1 => {
+            anchor.next_sibling().is_some_and(check_candidate)
         }
-        Combinator::SubsequentSibling => {
-            let mut stack = Vec::new();
-            let mut sib = anchor.next_sibling();
-            while let Some(s) = sib {
-                stack.push(s);
-                sib = s.next_sibling();
+        Combinator::NextSibling | Combinator::SubsequentSibling => {
+            let sib = anchor.next_sibling();
+            if needs_descend {
+                let stop_parent = anchor.parent().map(|p| p.node_id());
+                scan_has_subtree(sib, stop_parent, check_candidate)
+            } else {
+                scan_has_siblings(sib, check_candidate)
             }
-            stack.reverse();
-            scan_has_stack(&mut stack, check_candidate, needs_descend)
         }
         Combinator::Child => {
-            if sel.compound_count == 1 {
-                let mut child = anchor.first_child();
-                while let Some(c) = child {
-                    if check_candidate(c) {
-                        return true;
-                    }
-                    child = c.next_sibling();
-                }
-                return false;
+            let child = anchor.first_child();
+            if sel.compound_count > 1 && needs_descend {
+                scan_has_subtree(child, Some(anchor.node_id()), check_candidate)
+            } else {
+                scan_has_siblings(child, check_candidate)
             }
-            let mut stack = Vec::new();
-            let mut child = anchor.first_child();
-            while let Some(c) = child {
-                stack.push(c);
-                child = c.next_sibling();
-            }
-            scan_has_stack(&mut stack, check_candidate, true)
         }
         Combinator::Descendant | Combinator::None => {
-            let mut stack = Vec::new();
-            let mut child = anchor.first_child();
-            while let Some(c) = child {
-                stack.push(c);
-                child = c.next_sibling();
-            }
-            scan_has_stack(&mut stack, check_candidate, true)
+            scan_has_subtree(anchor.first_child(), Some(anchor.node_id()), check_candidate)
         }
     }
 }
 
-fn scan_has_stack<'a, E: ElementView<'a>>(
-    stack: &mut Vec<E>,
+fn scan_has_siblings<'a, E: ElementView<'a>>(
+    first: Option<E>,
     check_candidate: impl Fn(E) -> bool,
-    descend: bool,
 ) -> bool {
     let mut visited = 0usize;
-    while let Some(node) = stack.pop() {
+    let mut cur = first;
+    while let Some(node) = cur {
         if visited >= MAX_HAS_VISIT {
             break;
         }
@@ -452,12 +424,41 @@ fn scan_has_stack<'a, E: ElementView<'a>>(
         if check_candidate(node) {
             return true;
         }
-        if descend {
-            let mut child = node.first_child();
-            while let Some(c) = child {
-                stack.push(c);
-                child = c.next_sibling();
+        cur = node.next_sibling();
+    }
+    false
+}
+
+fn scan_has_subtree<'a, E: ElementView<'a>>(
+    first: Option<E>,
+    stop_parent_id: Option<u64>,
+    check_candidate: impl Fn(E) -> bool,
+) -> bool {
+    let Some(mut cur) = first else {
+        return false;
+    };
+    let mut visited = 0usize;
+    while visited < MAX_HAS_VISIT {
+        visited += 1;
+        if check_candidate(cur) {
+            return true;
+        }
+        if let Some(child) = cur.first_child() {
+            cur = child;
+            continue;
+        }
+        loop {
+            if let Some(next) = cur.next_sibling() {
+                cur = next;
+                break;
             }
+            let Some(p) = cur.parent() else {
+                return false;
+            };
+            if Some(p.node_id()) == stop_parent_id {
+                return false;
+            }
+            cur = p;
         }
     }
     false
