@@ -68,12 +68,8 @@ pub(super) fn evaluate_property_pass(
     let mut unassigned = [0u64; BITSET_WORDS];
     if use_bitmask_skip {
         for &e in &scratch.ordered_rules[..ordered_len] {
-            let rmask = if e.imp_pass {
-                sheet.rule_imp_masks.get(e.rule_idx as usize)
-            } else {
-                sheet.rule_normal_masks.get(e.rule_idx as usize)
-            };
-            if let Some(rmask) = rmask {
+            if let Some(ids) = sheet.rule_mask_ids.get(e.rule_idx as usize) {
+                let rmask = sheet.mask_table.get(ids[usize::from(e.imp_pass)]);
                 for (u, (&m, &s)) in unassigned.iter_mut().zip(rmask.iter().zip(seen.iter())) {
                     *u |= m & !s;
                 }
@@ -142,20 +138,15 @@ pub(super) fn evaluate_property_pass(
                 )?;
             }
         } else {
-            if use_bitmask_skip {
-                let rmask = if entry.imp_pass {
-                    sheet.rule_imp_masks.get(entry.rule_idx as usize)
-                } else {
-                    sheet.rule_normal_masks.get(entry.rule_idx as usize)
-                };
-                if let Some(rmask) = rmask {
-                    let mut overlap = 0u64;
-                    for (&m, &u) in rmask.iter().zip(unassigned.iter()) {
-                        overlap |= m & u;
-                    }
-                    if overlap == 0 {
-                        continue;
-                    }
+            if use_bitmask_skip && let Some(ids) = sheet.rule_mask_ids.get(entry.rule_idx as usize)
+            {
+                let rmask = sheet.mask_table.get(ids[usize::from(entry.imp_pass)]);
+                let mut overlap = 0u64;
+                for (&m, &u) in rmask.iter().zip(unassigned.iter()) {
+                    overlap |= m & u;
+                }
+                if overlap == 0 {
+                    continue;
                 }
             }
             let Some(rule) = sheet.rules.get(entry.rule_idx as usize) else {

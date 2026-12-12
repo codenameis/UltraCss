@@ -385,6 +385,8 @@ impl Stylesheet {
         if (word_len > 0 || custom_len > 0) && has_valid_selector {
             let word_start_u32 = u32::try_from(word_start).unwrap_or(u32::MAX);
             let custom_start_u32 = u32::try_from(custom_start).unwrap_or(u32::MAX);
+            let normal_mask_id = self.mask_table.intern(normal_mask);
+            let imp_mask_id = self.mask_table.intern(imp_mask);
             for &sel in selectors {
                 if !sel.valid {
                     continue;
@@ -409,8 +411,7 @@ impl Stylesheet {
                 });
                 self.rule_pseudo_mask_hi.push(pseudo_mask_hi);
                 self.rule_bloom_hi.push(bloom_hi);
-                self.rule_normal_masks.push(normal_mask);
-                self.rule_imp_masks.push(imp_mask);
+                self.rule_mask_ids.push([normal_mask_id, imp_mask_id]);
                 let rule = CssRule {
                     selector: sel,
                     decls: DeclBlock {

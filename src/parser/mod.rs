@@ -3,6 +3,7 @@ mod decls;
 mod font_face;
 mod index;
 mod layers;
+mod mask_table;
 mod nesting;
 mod property_eval;
 mod property_rule;
@@ -23,6 +24,7 @@ pub use at_rules::eval_supports_condition;
 pub(crate) use decls::parse_inline_declarations;
 pub use font_face::parse_font_face_src;
 pub use index::CsrIndex;
+pub(crate) use mask_table::MaskTable;
 pub use property_rule::{
     PropertySyntax, RegisteredProperty, SyntaxComponent, SyntaxMultiplier, SyntaxType,
     parse_syntax_descriptor, validate_and_compute_registered_value,

@@ -12,7 +12,8 @@ use super::layers::LayerTree;
 use super::nesting::{qualify_scope_relative_parent, resolve_nested_selector};
 use super::{
     ContainerRule, CsrIndex, CssRule, CustomDecl, FontFaceRule, ImportRule, KeyframesRule,
-    MAX_PARSE_DEPTH, PropertySyntax, RegisteredProperty, RuleFastHeader, ScopeRule, SyntaxType,
+    MAX_PARSE_DEPTH, MaskTable, PropertySyntax, RegisteredProperty, RuleFastHeader, ScopeRule,
+    SyntaxType,
 };
 use crate::bytecode::{DeclBlock, DeclarationPool, ValueTag};
 use crate::error::CssError;
@@ -38,8 +39,8 @@ pub struct Stylesheet {
     pub(crate) rule_headers: Vec<RuleFastHeader>,
     pub(crate) rule_pseudo_mask_hi: Vec<u16>,
     pub(crate) rule_bloom_hi: Vec<u64>,
-    pub(crate) rule_normal_masks: Vec<[u64; 8]>,
-    pub(crate) rule_imp_masks: Vec<[u64; 8]>,
+    pub(crate) rule_mask_ids: Vec<[u32; 2]>,
+    pub(crate) mask_table: MaskTable,
     pub(crate) custom_decls: Vec<CustomDecl>,
     pub(crate) media_queries: Vec<MediaQueryEntry>,
     pub(crate) keyframes: Vec<String>,
@@ -92,8 +93,8 @@ impl Stylesheet {
             rule_headers: Vec::new(),
             rule_pseudo_mask_hi: Vec::new(),
             rule_bloom_hi: Vec::new(),
-            rule_normal_masks: Vec::new(),
-            rule_imp_masks: Vec::new(),
+            rule_mask_ids: Vec::new(),
+            mask_table: MaskTable::new(),
             custom_decls: Vec::new(),
             media_queries: Vec::new(),
             keyframes: Vec::new(),
@@ -258,8 +259,8 @@ impl Stylesheet {
             entries: vec![
                 ("rules", vec_bytes(&self.rules)),
                 ("rule_headers", vec_bytes(&self.rule_headers)),
-                ("rule_normal_masks", vec_bytes(&self.rule_normal_masks)),
-                ("rule_imp_masks", vec_bytes(&self.rule_imp_masks)),
+                ("rule_mask_ids", vec_bytes(&self.rule_mask_ids)),
+                ("mask_table", self.mask_table.heap_bytes()),
                 ("pool.words", pool_words),
                 ("pool.text", pool_text),
                 ("custom_decls", vec_bytes(&self.custom_decls)),
