@@ -61,12 +61,20 @@ pub struct CalcValue {
 impl CalcValue {
     #[inline(always)]
     pub const fn px(v: f32) -> Self {
-        Self { px: v, pct: 0.0, is_pct_only: false }
+        Self {
+            px: v,
+            pct: 0.0,
+            is_pct_only: false,
+        }
     }
 
     #[inline(always)]
     pub const fn pct(v: f32) -> Self {
-        Self { px: 0.0, pct: v, is_pct_only: true }
+        Self {
+            px: 0.0,
+            pct: v,
+            is_pct_only: true,
+        }
     }
 
     /// Resolves a possibly mixed `px + %` expression against a containing-block dimension.
@@ -92,19 +100,47 @@ pub(crate) struct CalcPair {
 
 impl CalcPair {
     pub(crate) fn scalar(v: f32) -> Self {
-        Self { px: 0.0, pct: 0.0, num: v, has_dim: false, has_pct: false, has_angle: false }
+        Self {
+            px: 0.0,
+            pct: 0.0,
+            num: v,
+            has_dim: false,
+            has_pct: false,
+            has_angle: false,
+        }
     }
 
     pub(crate) fn px(v: f32) -> Self {
-        Self { px: v, pct: 0.0, num: 0.0, has_dim: true, has_pct: false, has_angle: false }
+        Self {
+            px: v,
+            pct: 0.0,
+            num: 0.0,
+            has_dim: true,
+            has_pct: false,
+            has_angle: false,
+        }
     }
 
     pub(crate) fn pct(v: f32) -> Self {
-        Self { px: 0.0, pct: v, num: 0.0, has_dim: false, has_pct: true, has_angle: false }
+        Self {
+            px: 0.0,
+            pct: v,
+            num: 0.0,
+            has_dim: false,
+            has_pct: true,
+            has_angle: false,
+        }
     }
 
     pub(crate) fn angle(rad: f32) -> Self {
-        Self { px: 0.0, pct: 0.0, num: rad, has_dim: false, has_pct: false, has_angle: true }
+        Self {
+            px: 0.0,
+            pct: 0.0,
+            num: rad,
+            has_dim: false,
+            has_pct: false,
+            has_angle: true,
+        }
     }
 
     #[inline]
@@ -145,7 +181,11 @@ fn eval_parsed_expr(raw: &str, ctx: &CalcContext) -> Option<CalcPair> {
     if s.is_empty() {
         return None;
     }
-    let mut parser = Parser { bytes: s.as_bytes(), pos: 0, ctx };
+    let mut parser = Parser {
+        bytes: s.as_bytes(),
+        pos: 0,
+        ctx,
+    };
     let val = parser.parse_expr(0)?;
     parser.skip_ws();
     (parser.pos == parser.bytes.len()).then_some(val)
@@ -192,7 +232,11 @@ pub fn eval_number_or_pct_math(raw: &str, ctx: &CalcContext, pct_scale: f32) -> 
     if val.has_dim || val.has_angle {
         return None;
     }
-    let out = if val.has_pct { val.pct * 0.01 * pct_scale } else { val.num };
+    let out = if val.has_pct {
+        val.pct * 0.01 * pct_scale
+    } else {
+        val.num
+    };
     Some(clamp_calc_float(out))
 }
 
@@ -217,13 +261,23 @@ pub fn eval_number_math(raw: &str, ctx: &CalcContext) -> Option<f32> {
 
 #[inline]
 fn positive_or(val: f32, fallback: f32) -> f32 {
-    if val.is_finite() && val > 0.0 { val } else { fallback }
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        fallback
+    }
 }
 
 #[inline]
 fn non_neg_or(opt: Option<f32>, fallback: f32) -> f32 {
     opt.filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or_else(|| if fallback.is_finite() && fallback >= 0.0 { fallback } else { 0.0 })
+        .unwrap_or_else(|| {
+            if fallback.is_finite() && fallback >= 0.0 {
+                fallback
+            } else {
+                0.0
+            }
+        })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,13 +298,32 @@ pub(crate) struct LinearBases {
 pub(crate) fn sanitize_linear_bases(ctx: &CalcContext) -> LinearBases {
     let root_fs = positive_or(ctx.root_font_px, DEFAULT_FONT_SIZE_PX);
     let elem_fs = positive_or(ctx.elem_font_px, DEFAULT_FONT_SIZE_PX);
-    let vw = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 { ctx.viewport_w } else { 0.0 };
-    let vh = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 { ctx.viewport_h } else { 0.0 };
+    let vw = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 {
+        ctx.viewport_w
+    } else {
+        0.0
+    };
+    let vh = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 {
+        ctx.viewport_h
+    } else {
+        0.0
+    };
     let cqw = non_neg_or(ctx.container_w_px, vw);
     let cqh = non_neg_or(ctx.container_h_px, vh);
     let cqi = non_neg_or(ctx.container_inline_px.or(ctx.container_w_px), vw);
     let cqb = non_neg_or(ctx.container_block_px.or(ctx.container_h_px), vh);
-    LinearBases { root_fs, elem_fs, vw, vh, vmin: vw.min(vh), vmax: vw.max(vh), cqw, cqh, cqi, cqb }
+    LinearBases {
+        root_fs,
+        elem_fs,
+        vw,
+        vh,
+        vmin: vw.min(vh),
+        vmax: vw.max(vh),
+        cqw,
+        cqh,
+        cqi,
+        cqb,
+    }
 }
 
 /// Resolves a compiled [`RelLengthUnit`] multiplier into CSS pixels using `ctx`.
@@ -274,16 +347,32 @@ pub fn resolve_rel_length_unit(num: f32, unit: RelLengthUnit, ctx: &CalcContext)
         RelLengthUnit::Vh => (num * vh) / PERCENT_DIVISOR,
         RelLengthUnit::Vmin => (num * b.vmin) / PERCENT_DIVISOR,
         RelLengthUnit::Vmax => (num * b.vmax) / PERCENT_DIVISOR,
-        RelLengthUnit::Ch => num * positive_or(ctx.elem_metrics.ch_advance_px, elem_fs * CH_FALLBACK_RATIO),
-        RelLengthUnit::Rch => num * positive_or(ctx.root_metrics.ch_advance_px, root_fs * CH_FALLBACK_RATIO),
-        RelLengthUnit::Ex => num * positive_or(ctx.elem_metrics.x_height_px, elem_fs * EX_FALLBACK_RATIO),
-        RelLengthUnit::Rex => num * positive_or(ctx.root_metrics.x_height_px, root_fs * EX_FALLBACK_RATIO),
+        RelLengthUnit::Ch => {
+            num * positive_or(ctx.elem_metrics.ch_advance_px, elem_fs * CH_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Rch => {
+            num * positive_or(ctx.root_metrics.ch_advance_px, root_fs * CH_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Ex => {
+            num * positive_or(ctx.elem_metrics.x_height_px, elem_fs * EX_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Rex => {
+            num * positive_or(ctx.root_metrics.x_height_px, root_fs * EX_FALLBACK_RATIO)
+        }
         RelLengthUnit::Ic => num * positive_or(ctx.elem_metrics.ic_advance_px, elem_fs),
         RelLengthUnit::Ric => num * positive_or(ctx.root_metrics.ic_advance_px, root_fs),
-        RelLengthUnit::Cap => num * positive_or(ctx.elem_metrics.cap_height_px, elem_fs * CAP_FALLBACK_RATIO),
-        RelLengthUnit::Rcap => num * positive_or(ctx.root_metrics.cap_height_px, root_fs * CAP_FALLBACK_RATIO),
-        RelLengthUnit::Lh => num * positive_or(ctx.elem_metrics.line_height_px, elem_fs * LH_FALLBACK_RATIO),
-        RelLengthUnit::Rlh => num * positive_or(ctx.root_metrics.line_height_px, root_fs * LH_FALLBACK_RATIO),
+        RelLengthUnit::Cap => {
+            num * positive_or(ctx.elem_metrics.cap_height_px, elem_fs * CAP_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Rcap => {
+            num * positive_or(ctx.root_metrics.cap_height_px, root_fs * CAP_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Lh => {
+            num * positive_or(ctx.elem_metrics.line_height_px, elem_fs * LH_FALLBACK_RATIO)
+        }
+        RelLengthUnit::Rlh => {
+            num * positive_or(ctx.root_metrics.line_height_px, root_fs * LH_FALLBACK_RATIO)
+        }
         RelLengthUnit::Cqw => (num * b.cqw) / PERCENT_DIVISOR,
         RelLengthUnit::Cqh => (num * b.cqh) / PERCENT_DIVISOR,
         RelLengthUnit::Cqi => (num * ci) / PERCENT_DIVISOR,
@@ -303,7 +392,11 @@ pub fn convert_length_unit(num: f32, unit: &str, ctx: &CalcContext) -> Option<f3
         return resolve_rel_length_unit(num, rel, ctx);
     }
     let px = if unit.is_empty() {
-        if num == 0.0 { 0.0 } else { return None; }
+        if num == 0.0 {
+            0.0
+        } else {
+            return None;
+        }
     } else if unit.eq_ignore_ascii_case("px") {
         num
     } else if unit.eq_ignore_ascii_case("pt") {
@@ -415,7 +508,11 @@ impl<'a> Parser<'a> {
                     lhs = CalcPair {
                         px: if rhs.has_dim { rhs.px * s } else { 0.0 },
                         pct: if rhs.has_pct { rhs.pct * s } else { 0.0 },
-                        num: if rhs.has_angle || rhs.is_scalar() { rhs.num * s } else { 0.0 },
+                        num: if rhs.has_angle || rhs.is_scalar() {
+                            rhs.num * s
+                        } else {
+                            0.0
+                        },
                         has_dim: rhs.has_dim,
                         has_pct: rhs.has_pct,
                         has_angle: rhs.has_angle,
@@ -498,7 +595,11 @@ impl<'a> Parser<'a> {
             return Some(CalcPair {
                 px: if val.has_dim { -val.px } else { 0.0 },
                 pct: if val.has_pct { -val.pct } else { 0.0 },
-                num: if val.has_angle || val.is_scalar() { -val.num } else { 0.0 },
+                num: if val.has_angle || val.is_scalar() {
+                    -val.num
+                } else {
+                    0.0
+                },
                 has_dim: val.has_dim,
                 has_pct: val.has_pct,
                 has_angle: val.has_angle,
@@ -510,7 +611,8 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self) -> Option<CalcPair> {
         self.skip_ws();
         let start = self.pos;
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
         {
             self.pos += 1;
         }
@@ -526,7 +628,10 @@ impl<'a> Parser<'a> {
                 digits = true;
             }
         }
-        if digits && self.pos + 1 < self.bytes.len() && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E') {
+        if digits
+            && self.pos + 1 < self.bytes.len()
+            && (self.bytes[self.pos] == b'e' || self.bytes[self.pos] == b'E')
+        {
             let mut ep = self.pos + 1;
             if ep < self.bytes.len() && (self.bytes[ep] == b'+' || self.bytes[ep] == b'-') {
                 ep += 1;

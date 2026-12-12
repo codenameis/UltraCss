@@ -100,7 +100,10 @@ fn replace_unquoted_ampersand(
     let mut found = false;
     let bytes = branch.as_bytes();
     let parent_non_type = raw_parent.is_some_and(|p| {
-        matches!(p.as_bytes().first().copied(), Some(b'.' | b'#' | b':' | b'['))
+        matches!(
+            p.as_bytes().first().copied(),
+            Some(b'.' | b'#' | b':' | b'[')
+        )
     });
     let mut in_quote: Option<u8> = None;
     let mut bracket = 0usize;
@@ -119,7 +122,10 @@ fn replace_unquoted_ampersand(
             if b == q {
                 in_quote = None;
             }
-            let ch = branch.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+            let ch = branch
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .unwrap_or(' ');
             out.push(ch);
             i += ch.len_utf8();
             continue;
@@ -151,7 +157,18 @@ fn replace_unquoted_ampersand(
                 let right_ok = i + 1 == bytes.len()
                     || matches!(
                         bytes[i + 1],
-                        b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'+' | b'~' | b')' | b',' | b'.' | b'#' | b':' | b'['
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b'>'
+                            | b'+'
+                            | b'~'
+                            | b')'
+                            | b','
+                            | b'.'
+                            | b'#'
+                            | b':'
+                            | b'['
                     );
                 if let Some(raw) = raw_parent
                     && left_ok
@@ -164,7 +181,10 @@ fn replace_unquoted_ampersand(
                 i += 1;
             }
             _ => {
-                let ch = branch.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+                let ch = branch
+                    .get(i..)
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or(' ');
                 out.push(ch);
                 i += ch.len_utf8();
             }
@@ -197,9 +217,33 @@ pub(super) fn contains_unquoted_ampersand(branch: &str) -> bool {
                 _ => {}
             }
         }
-        i += if b >= 0x80 { utf8_char_len(branch, i) } else { 1 };
+        i += if b >= 0x80 {
+            utf8_char_len(branch, i)
+        } else {
+            1
+        };
     }
     false
+}
+
+pub(super) fn qualify_scope_relative_parent(parent_selector: &str) -> String {
+    let branches = split_top_level_comma(parent_selector);
+    if branches.is_empty() {
+        return parent_selector.trim().to_owned();
+    }
+    let mut out = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed.as_bytes().first(), Some(b'>' | b'+' | b'~')) {
+            out.push(format!(":scope {trimmed}"));
+        } else {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out.join(", ")
 }
 
 pub(super) fn resolve_nested_selector(parent_selector: &str, prelude: &str) -> String {

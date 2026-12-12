@@ -385,7 +385,8 @@ impl StyleEngine {
             total_summary.restyled_count = buf.nodes.len();
             total_summary.union_damage |= pass_sum.union_damage;
             total_summary.layout_damage |= pass_sum.layout_damage;
-            total_summary.composite_only = total_summary.union_damage == crate::arena::DAMAGE_COMPOSITE;
+            total_summary.composite_only =
+                total_summary.union_damage == crate::arena::DAMAGE_COMPOSITE;
             total_summary.container_reruns = pass;
 
             if (pass_sum.union_damage & DAMAGE_CONTAINER) == 0 || pass >= MAX_CONTAINER_PASSES {

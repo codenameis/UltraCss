@@ -1,5 +1,6 @@
 use crate::calc_linear::LinearCalc;
 use crate::color::Rgba8;
+use crate::mem_report::vec_bytes;
 use crate::registry::PropertyId;
 
 /// Value tag encoded in bits 16..21 of a bytecode header word.
@@ -148,6 +149,14 @@ impl DeclarationPool {
     }
 
     #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.words)
+            .saturating_add(vec_bytes(&self.text))
+            .saturating_add(vec_bytes(&self.linear_calcs))
+            .saturating_add(vec_bytes(&self.pending_shorthands))
+    }
+
+    #[inline]
     pub(crate) fn checkpoint(&self) -> PoolCheckpoint {
         PoolCheckpoint {
             words: self.words.len(),
@@ -204,7 +213,14 @@ impl DeclarationPool {
         self.words.push(pack_header(prop, important, tag, payload));
     }
 
-    pub fn push_f32(&mut self, prop: PropertyId, important: bool, tag: ValueTag, payload: u16, val: f32) {
+    pub fn push_f32(
+        &mut self,
+        prop: PropertyId,
+        important: bool,
+        tag: ValueTag,
+        payload: u16,
+        val: f32,
+    ) {
         self.words.push(pack_header(prop, important, tag, payload));
         self.words.push(val.to_bits());
     }
@@ -223,17 +239,20 @@ impl DeclarationPool {
     }
 
     pub fn push_color(&mut self, prop: PropertyId, important: bool, rgba: Rgba8) {
-        self.words.push(pack_header(prop, important, ValueTag::ColorRgba, 0));
+        self.words
+            .push(pack_header(prop, important, ValueTag::ColorRgba, 0));
         self.words.push(rgba.0);
     }
 
     pub fn push_i32(&mut self, prop: PropertyId, important: bool, v: i32) {
-        self.words.push(pack_header(prop, important, ValueTag::Integer, 0));
+        self.words
+            .push(pack_header(prop, important, ValueTag::Integer, 0));
         self.words.push(v as u32);
     }
 
     pub fn push_ratio(&mut self, prop: PropertyId, important: bool, a: f32, b: f32) {
-        self.words.push(pack_header(prop, important, ValueTag::Ratio, 0));
+        self.words
+            .push(pack_header(prop, important, ValueTag::Ratio, 0));
         self.words.push(a.to_bits());
         self.words.push(b.to_bits());
     }
@@ -317,7 +336,9 @@ impl DeclarationPool {
     #[inline]
     pub fn block_slice(&self, block: DeclBlock) -> &[u32] {
         let start = block.word_start as usize;
-        let end = start.saturating_add(block.word_len as usize).min(self.words.len());
+        let end = start
+            .saturating_add(block.word_len as usize)
+            .min(self.words.len());
         self.words.get(start..end).unwrap_or(&[])
     }
 
@@ -343,7 +364,10 @@ impl<'a> Iterator for BlockIter<'a> {
         let &header = self.slice.get(self.cursor)?;
         let (prop, imp, tag, payload) = unpack_header(header);
         let wlen = DeclarationPool::instruction_word_len(tag);
-        let extra = self.slice.get(self.cursor + 1..self.cursor + wlen).unwrap_or(&[]);
+        let extra = self
+            .slice
+            .get(self.cursor + 1..self.cursor + wlen)
+            .unwrap_or(&[]);
         self.cursor += wlen;
         Some((prop, imp, tag, payload, extra))
     }

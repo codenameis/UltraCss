@@ -1,7 +1,10 @@
 use crate::calc::{CalcContext, convert_length_unit, eval_length_math};
-use crate::color::{ColorEvalContext, Rgba8, parse_css_color, parse_css_color_with_ctx, uses_deferred_color, uses_light_dark};
-pub(super) use crate::tokenizer::split_top_level_ws;
+use crate::color::{
+    ColorEvalContext, Rgba8, parse_css_color, parse_css_color_with_ctx, uses_deferred_color,
+    uses_light_dark,
+};
 use crate::tokenizer::ascii_lower_buf;
+pub(super) use crate::tokenizer::split_top_level_ws;
 
 const CSS_PI: f32 = core::f32::consts::PI;
 const GRAD_TO_DEG: f32 = 0.9;
@@ -439,9 +442,7 @@ pub(crate) fn fn_name_and_inner(tok: &str) -> Option<(&str, &str)> {
     let t = tok.trim();
     let open = t.find('(')?;
     let fname = t.get(..open)?;
-    if fname.is_empty()
-        || fname.bytes().any(|b| b.is_ascii_whitespace())
-        || !is_valid_ident(fname)
+    if fname.is_empty() || fname.bytes().any(|b| b.is_ascii_whitespace()) || !is_valid_ident(fname)
     {
         return None;
     }
@@ -480,9 +481,8 @@ pub(crate) fn is_valid_ident(tok: &str) -> bool {
     if !(first.is_ascii_alphabetic() || first == b'_' || first == b'-' || first >= 0x80) {
         return false;
     }
-    !t.bytes().any(|b| {
-        !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'\\' || b >= 0x80)
-    })
+    !t.bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'\\' || b >= 0x80))
 }
 
 pub(crate) fn is_valid_quoted_string(tok: &str) -> bool {

@@ -10,7 +10,7 @@ use super::hot::{
     HotInherited, HotNonInherited, KIND_LENGTH_PCT, get_scalar_kind, hash_hot_inh,
     hash_hot_non_inh, set_scalar_kind,
 };
-use super::index::{hash_bytes, hash_u64_pair, hash_u32_slice};
+use super::index::{hash_bytes, hash_u32_slice, hash_u64_pair};
 use super::mod_arena::StyleArena;
 use super::style_ref::FontFamilyIter;
 
@@ -31,10 +31,7 @@ impl StyleArena {
                 return false;
             };
             len as usize == bytes.len()
-                && self
-                    .strings
-                    .get(off as usize..off as usize + len as usize)
-                    == Some(bytes)
+                && self.strings.get(off as usize..off as usize + len as usize) == Some(bytes)
         }) {
             return Ok(hit);
         }
@@ -275,10 +272,9 @@ impl StyleArena {
 
     pub fn intern_non_inherited(&mut self, rec: HotNonInherited) -> Result<u32, CssError> {
         let h = hash_hot_non_inh(&rec);
-        if let Some(hit) = self
-            .non_inh_index
-            .find(h, |idx| self.hot_non_inherited.get(idx as usize) == Some(&rec))
-        {
+        if let Some(hit) = self.non_inh_index.find(h, |idx| {
+            self.hot_non_inherited.get(idx as usize) == Some(&rec)
+        }) {
             return Ok(hit);
         }
         let id = u32::try_from(self.hot_non_inherited.len()).unwrap_or(u32::MAX);

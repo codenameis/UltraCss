@@ -176,7 +176,8 @@ pub(crate) fn parse_property_rule(
         if decl_trimmed.is_empty() {
             continue;
         }
-        if let Some((desc_name, desc_val, important)) = split_declaration_with_tokens(decl_trimmed, tok_buf)
+        if let Some((desc_name, desc_val, important)) =
+            split_declaration_with_tokens(decl_trimmed, tok_buf)
         {
             if important {
                 continue;
@@ -312,9 +313,9 @@ fn is_computationally_independent_for_syntax(syntax: &PropertySyntax, raw: &str)
     let trimmed = raw.trim();
     let calc_ctx = CalcContext::default();
     let color_ctx = ColorEvalContext::default();
-    let matched_kind = components.iter().find_map(|comp| {
-        eval_component(comp, trimmed, &calc_ctx, color_ctx).map(|_| &comp.kind)
-    });
+    let matched_kind = components
+        .iter()
+        .find_map(|comp| eval_component(comp, trimmed, &calc_ctx, color_ctx).map(|_| &comp.kind));
     match matched_kind {
         Some(
             SyntaxType::StringType

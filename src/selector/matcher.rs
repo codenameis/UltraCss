@@ -179,10 +179,14 @@ fn matches_compound<'a, E: ElementView<'a>>(
             SimpleOp::Class(a) => elem.class_atoms().contains(&a),
             SimpleOp::PseudoFlag(flag) => elem.pseudo_state().has(flag),
             SimpleOp::Root | SimpleOp::Host => elem.is_root(),
-            SimpleOp::HostFn(list) => elem.is_root()
-                && !list.is_empty()
-                && list.iter().all(|s| s.valid)
-                && list.iter().any(|s| matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
+            SimpleOp::HostFn(list) => {
+                elem.is_root()
+                    && !list.is_empty()
+                    && list.iter().all(|s| s.valid)
+                    && list.iter().any(|s| {
+                        matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)
+                    })
+            }
             SimpleOp::Scope => match scope_root_id {
                 Some(rid) => elem.node_id() == rid,
                 None => elem.is_root(),
@@ -197,6 +201,12 @@ fn matches_compound<'a, E: ElementView<'a>>(
             SimpleOp::NthChild { a, b, from_end } => {
                 match_an_plus_b(elem.child_index(), elem.sibling_count(), a, b, from_end)
             }
+            SimpleOp::NthChildOf {
+                a,
+                b,
+                from_end,
+                list,
+            } => matches_nth_child_of(pool, list, elem, scope_root_id, a, b, from_end),
             SimpleOp::NthOfType { a, b, from_end } => {
                 match_an_plus_b(elem.type_index(), elem.type_sibling_count(), a, b, from_end)
             }
@@ -241,14 +251,16 @@ fn matches_compound<'a, E: ElementView<'a>>(
                 None => false,
                 Some(actual) => match_attr(op, actual, value, case_insensitive),
             },
-            SimpleOp::Is(list) | SimpleOp::Where(list) => list
-                .iter()
-                .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
-            SimpleOp::Not(list) => !list.is_empty()
-                && list.iter().all(|s| s.valid)
-                && !list
-                    .iter()
-                    .any(|s| matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)),
+            SimpleOp::Is(list) | SimpleOp::Where(list) => list.iter().any(|s| {
+                s.valid && matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)
+            }),
+            SimpleOp::Not(list) => {
+                !list.is_empty()
+                    && list.iter().all(|s| s.valid)
+                    && !list.iter().any(|s| {
+                        matches_words_rtl(pool, pool.selector_words(s), elem, scope_root_id)
+                    })
+            }
             SimpleOp::Unsupported => false,
         };
         if !ok {
@@ -306,6 +318,10 @@ fn match_an_plus_b(index: usize, count: usize, a: i32, b: i32, from_end: bool) -
     } else {
         index
     };
+    match_an_plus_b_pos(idx_usize, a, b)
+}
+
+fn match_an_plus_b_pos(idx_usize: usize, a: i32, b: i32) -> bool {
     match i32::try_from(idx_usize) {
         Ok(idx) if idx > 0 => match (a, idx.checked_sub(b)) {
             (0, _) => idx == b,
@@ -323,6 +339,45 @@ fn match_an_plus_b(index: usize, count: usize, a: i32, b: i32, from_end: bool) -
         },
         _ => false,
     }
+}
+
+fn matches_nth_child_of<'a, E: ElementView<'a>>(
+    pool: &SelectorPool,
+    list: &[Selector],
+    elem: E,
+    scope_root_id: Option<u64>,
+    a: i32,
+    b: i32,
+    from_end: bool,
+) -> bool {
+    let matches_list = |node: E| -> bool {
+        list.iter()
+            .any(|s| s.valid && matches_words_rtl(pool, pool.selector_words(s), node, scope_root_id))
+    };
+    if !matches_list(elem) {
+        return false;
+    }
+    let mut pos = 1usize;
+    let mut sib = if from_end {
+        elem.next_sibling()
+    } else {
+        elem.prev_sibling()
+    };
+    let mut steps = 0usize;
+    while let Some(node) = sib
+        && steps < MAX_HAS_VISIT
+    {
+        steps += 1;
+        if matches_list(node) {
+            pos += 1;
+        }
+        sib = if from_end {
+            node.next_sibling()
+        } else {
+            node.prev_sibling()
+        };
+    }
+    match_an_plus_b_pos(pos, a, b)
 }
 
 fn matches_has_words_rtl<'a, E: ElementView<'a>>(
@@ -360,7 +415,9 @@ fn matches_has_words_rtl<'a, E: ElementView<'a>>(
                 }
                 false
             }
-            Combinator::NextSibling => elem.prev_sibling().is_some_and(|s| s.node_id() == anchor_id),
+            Combinator::NextSibling => elem
+                .prev_sibling()
+                .is_some_and(|s| s.node_id() == anchor_id),
             Combinator::SubsequentSibling => {
                 let mut cur = elem.prev_sibling();
                 while let Some(s) = cur {
@@ -429,7 +486,12 @@ fn matches_has_selector<'a, E: ElementView<'a>>(
         && pool
             .iter_compounds(sel)
             .take(usize::from(sel.compound_count.saturating_sub(1)))
-            .any(|c| matches!(c.combinator_to_left, Combinator::Descendant | Combinator::Child));
+            .any(|c| {
+                matches!(
+                    c.combinator_to_left,
+                    Combinator::Descendant | Combinator::Child
+                )
+            });
 
     match leftmost {
         Combinator::NextSibling if sel.compound_count == 1 => {
@@ -452,9 +514,11 @@ fn matches_has_selector<'a, E: ElementView<'a>>(
                 scan_has_siblings(child, check_candidate)
             }
         }
-        Combinator::Descendant | Combinator::None => {
-            scan_has_subtree(anchor.first_child(), Some(anchor.node_id()), check_candidate)
-        }
+        Combinator::Descendant | Combinator::None => scan_has_subtree(
+            anchor.first_child(),
+            Some(anchor.node_id()),
+            check_candidate,
+        ),
     }
 }
 
@@ -523,7 +587,9 @@ fn match_attr(op: AttrOp, actual: &str, expected: &str, ci: bool) -> bool {
     match op {
         AttrOp::Exists => true,
         AttrOp::Equals => eq(actual, expected),
-        AttrOp::Includes => !expected.is_empty() && actual.split_whitespace().any(|w| eq(w, expected)),
+        AttrOp::Includes => {
+            !expected.is_empty() && actual.split_whitespace().any(|w| eq(w, expected))
+        }
         AttrOp::DashMatch => {
             eq(actual, expected)
                 || actual.get(..expected.len()).is_some_and(|prefix| {
@@ -531,7 +597,10 @@ fn match_attr(op: AttrOp, actual: &str, expected: &str, ci: bool) -> bool {
                 })
         }
         AttrOp::Prefix => {
-            !expected.is_empty() && actual.get(..expected.len()).is_some_and(|p| eq(p, expected))
+            !expected.is_empty()
+                && actual
+                    .get(..expected.len())
+                    .is_some_and(|p| eq(p, expected))
         }
         AttrOp::Suffix => {
             !expected.is_empty()

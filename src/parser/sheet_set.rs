@@ -1,8 +1,8 @@
 use crate::error::CssError;
 use crate::selector::CascadeOrigin;
 
-use super::index::StagingBuckets;
 use super::Stylesheet;
+use super::index::StagingBuckets;
 
 /// Opaque monotonic handle identifying a registered source sheet within [`StyleSheetSet`].
 ///
@@ -113,7 +113,12 @@ impl StyleSheetSet {
         let mut tok_buf = Vec::with_capacity(32);
         let mut staging = StagingBuckets::default();
         for entry in &self.entries {
-            next.append_source_into_staging(&entry.source, entry.origin, &mut tok_buf, &mut staging);
+            next.append_source_into_staging(
+                &entry.source,
+                entry.origin,
+                &mut tok_buf,
+                &mut staging,
+            );
         }
         next.finalize_staging(&mut staging);
         self.compiled = next;

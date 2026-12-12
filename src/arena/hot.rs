@@ -134,8 +134,13 @@ impl Default for HotInherited {
             }
             let pid = PropertyId(pid_raw as u16);
             if desc.storage_group == SG_HOT_INH_SCALAR
-                && let Some(cv) =
-                    parse_computed_value(desc, initial_value_str(pid), &ctx, Rgba8::BLACK, &mut |_| 0)
+                && let Some(cv) = parse_computed_value(
+                    desc,
+                    initial_value_str(pid),
+                    &ctx,
+                    Rgba8::BLACK,
+                    &mut |_| 0,
+                )
             {
                 s.set_scalar(desc.bit_width as usize, cv);
             }
@@ -211,7 +216,7 @@ impl HotInherited {
         let flags = self.color_scheme_flags();
         let has_light = (flags & COLOR_SCHEME_HAS_LIGHT) != 0;
         let has_dark = (flags & COLOR_SCHEME_HAS_DARK) != 0;
-        if has_light && has_dark {
+        if has_light == has_dark {
             prefers_dark
         } else {
             has_dark
@@ -245,8 +250,13 @@ impl Default for HotNonInherited {
             }
             let pid = PropertyId(pid_raw as u16);
             if desc.storage_group == SG_HOT_NON_INH_SCALAR
-                && let Some(cv) =
-                    parse_computed_value(desc, initial_value_str(pid), &ctx, Rgba8::BLACK, &mut |_| 0)
+                && let Some(cv) = parse_computed_value(
+                    desc,
+                    initial_value_str(pid),
+                    &ctx,
+                    Rgba8::BLACK,
+                    &mut |_| 0,
+                )
             {
                 s.set_scalar(desc.bit_width as usize, cv);
             }
@@ -335,7 +345,9 @@ pub(crate) fn hash_hot_inh(rec: &HotInherited) -> u64 {
     }
     h = hash_u64_pair(
         h,
-        u64::from(rec.i18n_bits) | (u64::from(rec.cold_inh_id) << 32) | (u64::from(rec.cold_active_mask) << 48),
+        u64::from(rec.i18n_bits)
+            | (u64::from(rec.cold_inh_id) << 32)
+            | (u64::from(rec.cold_active_mask) << 48),
     );
     h = hash_u64_pair(
         h,

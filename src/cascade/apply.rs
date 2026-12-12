@@ -3,12 +3,13 @@ use crate::bytecode::DeclarationPool;
 use crate::calc::CalcContext;
 use crate::color::ColorEvalContext;
 use crate::error::CssError;
-use crate::i18n::font_metrics::{fallback_font_metrics, resolve_font_metrics};
 use crate::i18n::FontMetricsProvider;
+use crate::i18n::font_metrics::{fallback_font_metrics, resolve_font_metrics};
 use crate::media::{MediaActiveMask, MediaEnv};
 use crate::parser::{CustomDecl, RULE_FLAG_HAS_EARLY_PROPS, Stylesheet};
 use crate::var_eval::INLINE_CUSTOM_NAME_BIT;
 
+use super::CascadeScratch;
 use super::apply_pass::{BITSET_WORDS, CascadePassKind, evaluate_property_pass};
 use super::apply_values::{
     CustomVarMeta, apply_custom_var_override, copy_cold_group_from_arena, extract_color,
@@ -16,11 +17,9 @@ use super::apply_values::{
 };
 use super::container::ContainerDims;
 use super::registered::{
-    filter_non_inherited_registered, is_registered_inherited,
-    resolve_registered_properties_pass1, resolve_registered_properties_pass2,
-    resolve_registered_syntax_prepass,
+    filter_non_inherited_registered, is_registered_inherited, resolve_registered_properties_pass1,
+    resolve_registered_properties_pass2, resolve_registered_syntax_prepass,
 };
-use super::CascadeScratch;
 
 const DEFAULT_LINE_HEIGHT_RATIO: f32 = 1.2;
 
@@ -173,7 +172,11 @@ pub(crate) fn apply_cascade(
     let parent_wm_key = extract_writing_mode_key(&parent_inh);
     let parent_rtl = parent_wm_key.is_rtl();
     let parent_fs = extract_font_size(&parent_inh);
-    let root_fs = if is_root { parent_fs } else { arena.root_font_px };
+    let root_fs = if is_root {
+        parent_fs
+    } else {
+        arena.root_font_px
+    };
     let root_metrics = if is_root {
         fallback_font_metrics(root_fs, root_fs * DEFAULT_LINE_HEIGHT_RATIO)
     } else {
@@ -196,7 +199,10 @@ pub(crate) fn apply_cascade(
 
     let has_color_scheme_candidate = scratch.ordered_rules[..ordered_len].iter().any(|e| {
         e.is_inline
-            || (sheet.rule_headers.get(e.rule_idx as usize).map_or(0, |h| h.flags)
+            || (sheet
+                .rule_headers
+                .get(e.rule_idx as usize)
+                .map_or(0, |h| h.flags)
                 & RULE_FLAG_HAS_EARLY_PROPS)
                 != 0
     });

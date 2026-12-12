@@ -16,12 +16,10 @@ use crate::registry::{
 use crate::values::ComputedValue;
 
 use super::apply_values::{
-    apply_css_wide, is_early_font_scale_prop, is_reverted_for_entry, resolve_shadow_value,
-    store_computed_into_builders, eval_bytecode_checked,
+    apply_css_wide, eval_bytecode_checked, is_early_font_scale_prop, is_reverted_for_entry,
+    resolve_shadow_value, store_computed_into_builders,
 };
-use super::pending::{
-    PendingSlotOutcome, eval_pending_shorthand_value, eval_var_slice_value,
-};
+use super::pending::{PendingSlotOutcome, eval_pending_shorthand_value, eval_var_slice_value};
 use super::{CascadeRuleEntry, CascadeScratch};
 
 pub(super) const BITSET_WORDS: usize = 8;
@@ -60,7 +58,10 @@ pub(super) fn evaluate_property_pass(
     let use_bitmask_skip = pass == CascadePassKind::Remaining
         && scratch.ordered_rules[..ordered_len].iter().all(|e| {
             !e.is_inline
-                && (sheet.rule_headers.get(e.rule_idx as usize).map_or(0, |h| h.flags)
+                && (sheet
+                    .rule_headers
+                    .get(e.rule_idx as usize)
+                    .map_or(0, |h| h.flags)
                     & (RULE_FLAG_HAS_REVERT | RULE_FLAG_USES_LOGICAL))
                     == 0
         });
@@ -106,7 +107,12 @@ pub(super) fn evaluate_property_pass(
                 let mut extra_buf = [0u32; 2];
                 let extra_cnt = (wlen - 1).min(2);
                 for (k, slot) in extra_buf.iter_mut().take(extra_cnt).enumerate() {
-                    *slot = scratch.inline_pool.words.get(off + 1 + k).copied().unwrap_or(0);
+                    *slot = scratch
+                        .inline_pool
+                        .words
+                        .get(off + 1 + k)
+                        .copied()
+                        .unwrap_or(0);
                 }
                 apply_instruction(
                     scratch,
@@ -157,7 +163,9 @@ pub(super) fn evaluate_property_pass(
             };
             let block = rule.decls;
             let mut cursor = block.word_start as usize;
-            let block_end = cursor.saturating_add(block.word_len as usize).min(sheet.pool.words.len());
+            let block_end = cursor
+                .saturating_add(block.word_len as usize)
+                .min(sheet.pool.words.len());
             while cursor < block_end {
                 let header = sheet.pool.words[cursor];
                 let (pid_raw, decl_imp, tag, payload) = unpack_header(header);
@@ -365,7 +373,8 @@ fn apply_instruction(
             }
             PendingSlotOutcome::Computed(cv) => cv,
         }
-    } else if tag == ValueTag::RawSlice && GrammarId::from_u8(desc.grammar_id) == GrammarId::ShadowList
+    } else if tag == ValueTag::RawSlice
+        && GrammarId::from_u8(desc.grammar_id) == GrammarId::ShadowList
     {
         let text_pool = if from_inline {
             &scratch.inline_pool
@@ -373,7 +382,12 @@ fn apply_instruction(
             &sheet.pool
         };
         let off = extra.first().copied().unwrap_or(0);
-        resolve_shadow_value(text_pool.text_slice(off, payload), calc_ctx, color_ctx, arena)?
+        resolve_shadow_value(
+            text_pool.text_slice(off, payload),
+            calc_ctx,
+            color_ctx,
+            arena,
+        )?
     } else {
         let text_pool = if from_inline {
             &scratch.inline_pool
@@ -381,14 +395,7 @@ fn apply_instruction(
             &sheet.pool
         };
         eval_bytecode_checked(
-            desc,
-            tag,
-            payload,
-            extra,
-            text_pool,
-            calc_ctx,
-            color_ctx,
-            arena,
+            desc, tag, payload, extra, text_pool, calc_ctx, color_ctx, arena,
         )?
     };
 

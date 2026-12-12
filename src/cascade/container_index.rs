@@ -4,8 +4,8 @@ use crate::tokenizer::ascii_lower_buf;
 use crate::values::{split_number_unit, split_top_level_comma};
 
 use super::container::{
-    ContainerCtx, resolve_physical_and_logical_dims, sanitize_container_dim, split_top_level_keyword,
-    strip_leading_kw, strip_outer_parens, eval_container_query,
+    ContainerCtx, eval_container_query, resolve_physical_and_logical_dims, sanitize_container_dim,
+    split_top_level_keyword, strip_leading_kw, strip_outer_parens,
 };
 
 pub(crate) const CONTAINER_BITSET_WORDS: usize = 4;
@@ -98,7 +98,12 @@ impl ContainerIntervalIndex {
 
         Self {
             width: build_axis_table(AxisKind::Width, container_rules, &rule_list[0], &by_axis[0]),
-            height: build_axis_table(AxisKind::Height, container_rules, &rule_list[1], &by_axis[1]),
+            height: build_axis_table(
+                AxisKind::Height,
+                container_rules,
+                &rule_list[1],
+                &by_axis[1],
+            ),
             inline_size: build_axis_table(
                 AxisKind::InlineSize,
                 container_rules,
@@ -249,7 +254,9 @@ fn extract_single_axis(
 
 fn extract_or_expr(raw: &str, axis_out: &mut Option<AxisKind>, out: &mut Vec<f32>) -> bool {
     if let Some(parts) = split_top_level_keyword(raw, "or") {
-        parts.into_iter().all(|p| extract_and_expr(p, axis_out, out))
+        parts
+            .into_iter()
+            .all(|p| extract_and_expr(p, axis_out, out))
     } else {
         extract_and_expr(raw, axis_out, out)
     }
@@ -257,7 +264,9 @@ fn extract_or_expr(raw: &str, axis_out: &mut Option<AxisKind>, out: &mut Vec<f32
 
 fn extract_and_expr(raw: &str, axis_out: &mut Option<AxisKind>, out: &mut Vec<f32>) -> bool {
     if let Some(parts) = split_top_level_keyword(raw, "and") {
-        parts.into_iter().all(|p| extract_atom_expr(p, axis_out, out))
+        parts
+            .into_iter()
+            .all(|p| extract_atom_expr(p, axis_out, out))
     } else {
         extract_atom_expr(raw, axis_out, out)
     }
@@ -397,7 +406,8 @@ fn parse_abs_px(v: &str) -> Option<f32> {
         || unit.eq_ignore_ascii_case("mm")
         || unit.eq_ignore_ascii_case("q")
     {
-        convert_length_unit(num, unit, &CalcContext::default()).filter(|v| v.is_finite() && *v >= 0.0)
+        convert_length_unit(num, unit, &CalcContext::default())
+            .filter(|v| v.is_finite() && *v >= 0.0)
     } else {
         None
     }

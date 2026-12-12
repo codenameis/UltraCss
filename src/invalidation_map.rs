@@ -2,34 +2,36 @@ use crate::selector::{
     Combinator, PseudoState, Selector, SelectorPool, SimpleOp, is_host_local_atom,
 };
 
-pub(crate) const INV_DESC_CLASS: u16 = 1 << 0;
-pub(crate) const INV_DESC_ATTR: u16 = 1 << 1;
-pub(crate) const INV_DESC_ID: u16 = 1 << 2;
-pub(crate) const INV_DESC_TAG: u16 = 1 << 3;
-pub(crate) const INV_SIB_NEXT_CLASS: u16 = 1 << 4;
-pub(crate) const INV_SIB_NEXT_ATTR: u16 = 1 << 5;
-pub(crate) const INV_SIB_SUBSEQ_CLASS: u16 = 1 << 6;
-pub(crate) const INV_SIB_SUBSEQ_ATTR: u16 = 1 << 7;
-pub(crate) const INV_HAS_ANCESTOR: u16 = 1 << 8;
-pub(crate) const INV_HAS_PREV_NEXT: u16 = 1 << 9;
-pub(crate) const INV_HAS_PREV_ALL: u16 = 1 << 10;
-pub(crate) const INV_SIB_NEXT_DESC: u16 = 1 << 11;
-pub(crate) const INV_SIB_SUBSEQ_DESC: u16 = 1 << 12;
-pub(crate) const INV_HAS_ANCESTOR_PREV_NEXT: u16 = 1 << 13;
-pub(crate) const INV_HAS_ANCESTOR_PREV_ALL: u16 = 1 << 14;
-pub(crate) const INV_HAS_SUBTREE: u16 = 1 << 15;
+pub(crate) const INV_DESC_CLASS: u32 = 1 << 0;
+pub(crate) const INV_DESC_ATTR: u32 = 1 << 1;
+pub(crate) const INV_DESC_ID: u32 = 1 << 2;
+pub(crate) const INV_DESC_TAG: u32 = 1 << 3;
+pub(crate) const INV_SIB_NEXT_CLASS: u32 = 1 << 4;
+pub(crate) const INV_SIB_NEXT_ATTR: u32 = 1 << 5;
+pub(crate) const INV_SIB_SUBSEQ_CLASS: u32 = 1 << 6;
+pub(crate) const INV_SIB_SUBSEQ_ATTR: u32 = 1 << 7;
+pub(crate) const INV_HAS_ANCESTOR: u32 = 1 << 8;
+pub(crate) const INV_HAS_PREV_NEXT: u32 = 1 << 9;
+pub(crate) const INV_HAS_PREV_ALL: u32 = 1 << 10;
+pub(crate) const INV_SIB_NEXT_DESC: u32 = 1 << 11;
+pub(crate) const INV_SIB_SUBSEQ_DESC: u32 = 1 << 12;
+pub(crate) const INV_HAS_ANCESTOR_PREV_NEXT: u32 = 1 << 13;
+pub(crate) const INV_HAS_ANCESTOR_PREV_ALL: u32 = 1 << 14;
+pub(crate) const INV_HAS_SUBTREE: u32 = 1 << 15;
+pub(crate) const INV_SIB_PREV_ALL: u32 = 1 << 16;
+pub(crate) const INV_SIB_PREV_DESC: u32 = 1 << 17;
 
-pub(crate) const INV_DESC_ALL_MASK: u16 =
+pub(crate) const INV_DESC_ALL_MASK: u32 =
     INV_DESC_CLASS | INV_DESC_ATTR | INV_DESC_ID | INV_DESC_TAG;
-pub(crate) const INV_SIB_NEXT_ALL_MASK: u16 =
+pub(crate) const INV_SIB_NEXT_ALL_MASK: u32 =
     INV_SIB_NEXT_CLASS | INV_SIB_NEXT_ATTR | INV_SIB_NEXT_DESC;
-pub(crate) const INV_SIB_SUBSEQ_ALL_MASK: u16 =
+pub(crate) const INV_SIB_SUBSEQ_ALL_MASK: u32 =
     INV_SIB_SUBSEQ_CLASS | INV_SIB_SUBSEQ_ATTR | INV_SIB_SUBSEQ_DESC;
 
 /// Zero-`HashMap` O(1) per-atom selector dependency bitmask for precision incremental invalidation.
 #[derive(Clone, Debug, Default)]
 pub struct InvalidationMap {
-    atom_flags: Vec<u16>,
+    atom_flags: Vec<u32>,
     pub descendant_pseudos: u32,
     pub descendant_universal: bool,
     pub descendant_lang: bool,
@@ -38,6 +40,8 @@ pub struct InvalidationMap {
     pub sibling_subseq_pseudos: u32,
     pub sibling_next_desc_pseudos: u32,
     pub sibling_subseq_desc_pseudos: u32,
+    pub sibling_prev_all_pseudos: u32,
+    pub sibling_prev_all_desc_pseudos: u32,
     pub has_pseudos: u32,
     pub has_any_has_prev_next: bool,
     pub has_any_has_prev_all: bool,
@@ -54,9 +58,13 @@ pub struct InvalidationMap {
     pub sibling_dir_subseq: bool,
     pub sibling_dir_next_desc: bool,
     pub sibling_dir_subseq_desc: bool,
+    pub sibling_dir_prev_all: bool,
+    pub sibling_dir_prev_all_desc: bool,
     pub(crate) any_descendant_non_pseudo: bool,
     pub(crate) any_next_sibling: bool,
     pub(crate) any_subseq_sibling: bool,
+    pub(crate) any_prev_sibling: bool,
+    pub(crate) has_any_prev_sib_desc: bool,
 }
 
 /// Backwards-compatible alias while transitioning tests to [`InvalidationMap`].
@@ -64,7 +72,7 @@ pub type InvalidationIndex = InvalidationMap;
 
 impl InvalidationMap {
     #[inline]
-    pub fn atom_flags(&self, atom: u32) -> u16 {
+    pub fn atom_flags(&self, atom: u32) -> u32 {
         if is_host_local_atom(atom) {
             return 0;
         }
@@ -77,7 +85,7 @@ impl InvalidationMap {
     }
 
     #[inline]
-    fn add_atom_flag(&mut self, atom: u32, bit: u16) {
+    fn add_atom_flag(&mut self, atom: u32, bit: u32) {
         if atom == 0 || is_host_local_atom(atom) {
             return;
         }
@@ -143,7 +151,42 @@ impl InvalidationMap {
                     Combinator::None => {}
                 }
             }
+            for part in comp.iter_parts() {
+                if let SimpleOp::NthChildOf { from_end, list, .. } = part {
+                    self.record_nth_of_list(list, pool, from_end, saw_desc_or_child_to_right);
+                }
+            }
             prev_comb = comp.combinator_to_left;
+        }
+    }
+
+    fn record_nth_of_list(
+        &mut self,
+        list: &[Selector],
+        pool: &SelectorPool,
+        from_end: bool,
+        with_descendant: bool,
+    ) {
+        let dir = if from_end {
+            SiblingDir::PrevAll
+        } else {
+            SiblingDir::Subseq
+        };
+        for sub in list {
+            if !sub.valid {
+                continue;
+            }
+            self.record_selector(sub, pool);
+            for comp in pool.iter_compounds(sub) {
+                if from_end {
+                    self.any_prev_sibling = true;
+                    self.has_any_prev_sib_desc |= with_descendant;
+                } else {
+                    self.any_subseq_sibling = true;
+                    self.has_any_subseq_sib_desc |= with_descendant;
+                }
+                self.record_compound_sibling_dir(comp.parts_words, pool, dir, with_descendant);
+            }
         }
     }
 
@@ -155,7 +198,8 @@ impl InvalidationMap {
             | SimpleOp::Where(inner)
             | SimpleOp::Not(inner)
             | SimpleOp::Has(inner)
-            | SimpleOp::HostFn(inner) => {
+            | SimpleOp::HostFn(inner)
+            | SimpleOp::NthChildOf { list: inner, .. } => {
                 for sub in inner {
                     if sub.valid {
                         for comp in pool.iter_compounds(sub) {
@@ -234,7 +278,11 @@ impl InvalidationMap {
                         };
                         (
                             INV_HAS_PREV_NEXT
-                                | if has_sibling_chain { INV_HAS_PREV_ALL } else { 0 }
+                                | if has_sibling_chain {
+                                    INV_HAS_PREV_ALL
+                                } else {
+                                    0
+                                }
                                 | anc,
                             has_sibling_chain,
                             true,
@@ -299,7 +347,7 @@ impl InvalidationMap {
     fn record_has_part(
         &mut self,
         part: SimpleOp<'_>,
-        has_flag: u16,
+        has_flag: u32,
         scope: HasScope,
         pool: &SelectorPool,
     ) {
@@ -320,7 +368,8 @@ impl InvalidationMap {
             | SimpleOp::Where(inner)
             | SimpleOp::Not(inner)
             | SimpleOp::Has(inner)
-            | SimpleOp::HostFn(inner) => {
+            | SimpleOp::HostFn(inner)
+            | SimpleOp::NthChildOf { list: inner, .. } => {
                 let _ = scope;
                 for sub in inner {
                     if sub.valid {
@@ -392,6 +441,9 @@ impl InvalidationMap {
                 SimpleOp::Has(inner) => {
                     self.record_has_list(inner, pool, HasScope::DescendantSubtree);
                 }
+                SimpleOp::NthChildOf { from_end, list, .. } => {
+                    self.record_nth_of_list(list, pool, from_end, true);
+                }
                 _ => {}
             }
         }
@@ -404,12 +456,46 @@ impl InvalidationMap {
         subsequent: bool,
         with_descendant: bool,
     ) {
-        let (cls_bit, attr_bit) = if subsequent {
-            let extra = if with_descendant { INV_SIB_SUBSEQ_DESC } else { 0 };
-            (INV_SIB_SUBSEQ_CLASS | extra, INV_SIB_SUBSEQ_ATTR | extra)
+        let dir = if subsequent {
+            SiblingDir::Subseq
         } else {
-            let extra = if with_descendant { INV_SIB_NEXT_DESC } else { 0 };
-            (INV_SIB_NEXT_CLASS | extra, INV_SIB_NEXT_ATTR | extra)
+            SiblingDir::Next
+        };
+        self.record_compound_sibling_dir(parts_words, pool, dir, with_descendant);
+    }
+
+    fn record_compound_sibling_dir(
+        &mut self,
+        parts_words: &[u32],
+        pool: &SelectorPool,
+        dir: SiblingDir,
+        with_descendant: bool,
+    ) {
+        let (cls_bit, attr_bit) = match dir {
+            SiblingDir::Subseq => {
+                let extra = if with_descendant {
+                    INV_SIB_SUBSEQ_DESC
+                } else {
+                    0
+                };
+                (INV_SIB_SUBSEQ_CLASS | extra, INV_SIB_SUBSEQ_ATTR | extra)
+            }
+            SiblingDir::Next => {
+                let extra = if with_descendant {
+                    INV_SIB_NEXT_DESC
+                } else {
+                    0
+                };
+                (INV_SIB_NEXT_CLASS | extra, INV_SIB_NEXT_ATTR | extra)
+            }
+            SiblingDir::PrevAll => {
+                let extra = if with_descendant {
+                    INV_SIB_PREV_DESC
+                } else {
+                    0
+                };
+                (INV_SIB_PREV_ALL | extra, INV_SIB_PREV_ALL | extra)
+            }
         };
         let mut pos = 0usize;
         while let Some((part, step)) = pool.decode_op(parts_words, pos) {
@@ -425,25 +511,41 @@ impl InvalidationMap {
                 | SimpleOp::Visited
                 | SimpleOp::Dir(_) => {
                     let mask = pseudo_invalidation_bits(part);
-                    if subsequent {
-                        self.sibling_subseq_pseudos |= mask;
-                        if with_descendant {
-                            self.sibling_subseq_desc_pseudos |= mask;
+                    match dir {
+                        SiblingDir::Subseq => {
+                            self.sibling_subseq_pseudos |= mask;
+                            if with_descendant {
+                                self.sibling_subseq_desc_pseudos |= mask;
+                            }
                         }
-                    } else {
-                        self.sibling_next_pseudos |= mask;
-                        if with_descendant {
-                            self.sibling_next_desc_pseudos |= mask;
+                        SiblingDir::Next => {
+                            self.sibling_next_pseudos |= mask;
+                            if with_descendant {
+                                self.sibling_next_desc_pseudos |= mask;
+                            }
+                        }
+                        SiblingDir::PrevAll => {
+                            self.sibling_prev_all_pseudos |= mask;
+                            if with_descendant {
+                                self.sibling_prev_all_desc_pseudos |= mask;
+                            }
                         }
                     }
                     if matches!(part, SimpleOp::Dir(_)) {
                         self.descendant_dir = true;
-                        if subsequent {
-                            self.sibling_dir_subseq = true;
-                            self.sibling_dir_subseq_desc |= with_descendant;
-                        } else {
-                            self.sibling_dir_next = true;
-                            self.sibling_dir_next_desc |= with_descendant;
+                        match dir {
+                            SiblingDir::Subseq => {
+                                self.sibling_dir_subseq = true;
+                                self.sibling_dir_subseq_desc |= with_descendant;
+                            }
+                            SiblingDir::Next => {
+                                self.sibling_dir_next = true;
+                                self.sibling_dir_next_desc |= with_descendant;
+                            }
+                            SiblingDir::PrevAll => {
+                                self.sibling_dir_prev_all = true;
+                                self.sibling_dir_prev_all_desc |= with_descendant;
+                            }
                         }
                     }
                 }
@@ -453,23 +555,29 @@ impl InvalidationMap {
                 | SimpleOp::HostFn(inner) => {
                     for sub in inner {
                         for comp in pool.iter_compounds(sub) {
-                            self.record_compound_sibling(
+                            self.record_compound_sibling_dir(
                                 comp.parts_words,
                                 pool,
-                                subsequent,
+                                dir,
                                 with_descendant,
                             );
                         }
                     }
                 }
-                SimpleOp::Has(inner) => self.record_has_list(
-                    inner,
-                    pool,
-                    HasScope::Sibling {
-                        subsequent,
-                        with_descendant,
-                    },
-                ),
+                SimpleOp::Has(inner) => {
+                    let subsequent = matches!(dir, SiblingDir::Subseq);
+                    self.record_has_list(
+                        inner,
+                        pool,
+                        HasScope::Sibling {
+                            subsequent,
+                            with_descendant,
+                        },
+                    );
+                }
+                SimpleOp::NthChildOf { from_end, list, .. } => {
+                    self.record_nth_of_list(list, pool, from_end, with_descendant);
+                }
                 _ => {}
             }
         }
@@ -477,10 +585,20 @@ impl InvalidationMap {
 }
 
 #[derive(Clone, Copy)]
+enum SiblingDir {
+    Next,
+    Subseq,
+    PrevAll,
+}
+
+#[derive(Clone, Copy)]
 enum HasScope {
     Subject,
     DescendantSubtree,
-    Sibling { subsequent: bool, with_descendant: bool },
+    Sibling {
+        subsequent: bool,
+        with_descendant: bool,
+    },
 }
 
 #[inline]

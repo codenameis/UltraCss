@@ -6,8 +6,8 @@ use crate::tokenizer::{advance_escape, ascii_lower_buf};
 
 use super::gradient_parse::parse_gradient;
 use super::grammar_parse::{
-    ShadowLayer, contains_math_fn, fn_name_and_inner, parse_angle_deg, parse_shadow_layers_with_ctx,
-    split_number_unit, split_top_level_comma, split_top_level_ws,
+    ShadowLayer, contains_math_fn, fn_name_and_inner, parse_angle_deg,
+    parse_shadow_layers_with_ctx, split_number_unit, split_top_level_comma, split_top_level_ws,
 };
 
 const PCT_TO_FACTOR: f32 = 0.01;
@@ -75,6 +75,49 @@ pub enum GradientSpec {
         repeating: bool,
         stops: Vec<ColorStop>,
     },
+}
+
+/// CSS Color 4 rectangular or polar gradient interpolation color space (`in <colorspace>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientColorSpace {
+    Srgb,
+    SrgbLinear,
+    DisplayP3,
+    A98Rgb,
+    ProphotoRgb,
+    Rec2020,
+    Lab,
+    Oklab,
+    Xyz,
+    XyzD50,
+    XyzD65,
+    Hsl,
+    Hwb,
+    Lch,
+    Oklch,
+}
+
+/// Polar hue interpolation method for cylindrical gradient color spaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GradientHueMethod {
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+}
+
+/// Parsed CSS gradient color interpolation method (`in <color-space> [<hue-interpolation-method>]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GradientInterpolation {
+    pub color_space: GradientColorSpace,
+    pub hue_method: Option<GradientHueMethod>,
+}
+
+/// Full parsed gradient descriptor paired with optional CSS Color 4 [`GradientInterpolation`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedGradient {
+    pub spec: GradientSpec,
+    pub interpolation: Option<GradientInterpolation>,
 }
 
 /// Single parsed `background-image` layer.
@@ -181,7 +224,9 @@ pub(super) fn parse_angle_strict_deg(tok: &str, ctx: &CalcContext) -> Option<f32
 pub(super) fn unquote_css_string(tok: &str) -> String {
     let t = tok.trim();
     let bytes = t.as_bytes();
-    if bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[0] == bytes[bytes.len() - 1]
+    if bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[0] == bytes[bytes.len() - 1]
     {
         let inner = &t[1..t.len() - 1];
         let mut out = String::with_capacity(inner.len());
@@ -243,7 +288,9 @@ pub fn parse_transform_list(raw: &str, ctx: &CalcContext) -> Option<Vec<Transfor
                 TransformOp::TranslateZ(parse_length_only_px(z, ctx)?)
             }
             "translate3d" => {
-                let [x, y, z] = args.as_slice() else { return None };
+                let [x, y, z] = args.as_slice() else {
+                    return None;
+                };
                 TransformOp::Translate3d(
                     parse_len_pct(x, ctx)?,
                     parse_len_pct(y, ctx)?,
@@ -274,7 +321,9 @@ pub fn parse_transform_list(raw: &str, ctx: &CalcContext) -> Option<Vec<Transfor
                 TransformOp::ScaleZ(parse_num_or_pct_factor(z, ctx)?)
             }
             "scale3d" => {
-                let [x, y, z] = args.as_slice() else { return None };
+                let [x, y, z] = args.as_slice() else {
+                    return None;
+                };
                 TransformOp::Scale3d(
                     parse_num_or_pct_factor(x, ctx)?,
                     parse_num_or_pct_factor(y, ctx)?,
@@ -298,7 +347,9 @@ pub fn parse_transform_list(raw: &str, ctx: &CalcContext) -> Option<Vec<Transfor
                 TransformOp::RotateZ(parse_angle_strict_deg(a, ctx)?)
             }
             "rotate3d" => {
-                let [x, y, z, a] = args.as_slice() else { return None };
+                let [x, y, z, a] = args.as_slice() else {
+                    return None;
+                };
                 TransformOp::Rotate3d(
                     x.parse::<f32>().ok().filter(|n| n.is_finite())?,
                     y.parse::<f32>().ok().filter(|n| n.is_finite())?,

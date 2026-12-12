@@ -7,7 +7,7 @@ use super::cold::{
 };
 use super::handle::{HANDLE_ID_MAX, NodeStyleHandle, RULE_NODE_UNSHARED};
 use super::hot::{KIND_LENGTH_PCT, get_scalar_kind, hash_hot_inh, hash_hot_non_inh};
-use super::index::{BucketIndex, hash_bytes, hash_u64_pair, hash_u32_slice};
+use super::index::{BucketIndex, hash_bytes, hash_u32_slice, hash_u64_pair};
 use super::mod_arena::{StyleArena, hash_rule_node_key};
 
 pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
@@ -155,7 +155,10 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
                 continue;
             }
             let (start, len) = arena.cold_records[g][rid];
-            if let Some(words) = arena.cold_items.get(start as usize..start as usize + len as usize) {
+            if let Some(words) = arena
+                .cold_items
+                .get(start as usize..start as usize + len as usize)
+            {
                 mark_cold_item_refs(words, &mut str_live, &mut shadow_live);
             }
         }
@@ -250,7 +253,11 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
             let mapped_tid = str_remap.get(pair.text_id as usize).copied().unwrap_or(0);
             new_custom_vars.push(CustomVarPair {
                 name_atom: pair.name_atom,
-                text_id: if mapped_tid == u32::MAX { 0 } else { mapped_tid },
+                text_id: if mapped_tid == u32::MAX {
+                    0
+                } else {
+                    mapped_tid
+                },
             });
         }
         let slice = &new_custom_vars[start as usize..];
@@ -329,18 +336,41 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
     for rec in &mut new_hot_inh {
         for slot in 0..HOT_INH_SCALAR_COUNT {
             if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_LENGTH_PCT {
-                let mapped = lp_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
+                let mapped = lp_remap
+                    .get(rec.scalars[slot] as usize)
+                    .copied()
+                    .unwrap_or(0);
                 rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
             }
         }
-        let mapped_ce = cenv_remap.get(rec.custom_env_id as usize).copied().unwrap_or(0);
+        let mapped_ce = cenv_remap
+            .get(rec.custom_env_id as usize)
+            .copied()
+            .unwrap_or(0);
         rec.custom_env_id = if mapped_ce == u32::MAX { 0 } else { mapped_ce };
-        let mapped_ci = cold_inh_remap.get(rec.cold_inh_id as usize).copied().unwrap_or(0);
+        let mapped_ci = cold_inh_remap
+            .get(rec.cold_inh_id as usize)
+            .copied()
+            .unwrap_or(0);
         rec.cold_inh_id = if mapped_ci == u16::MAX { 0 } else { mapped_ci };
-        let mapped_lang = str_remap.get(rec.effective_lang_str_id as usize).copied().unwrap_or(0);
-        rec.effective_lang_str_id = if mapped_lang == u32::MAX { 0 } else { mapped_lang };
-        let mapped_fam = fam_remap.get(rec.font_family_slice_id as usize).copied().unwrap_or(0);
-        rec.font_family_slice_id = if mapped_fam == u32::MAX { 0 } else { mapped_fam };
+        let mapped_lang = str_remap
+            .get(rec.effective_lang_str_id as usize)
+            .copied()
+            .unwrap_or(0);
+        rec.effective_lang_str_id = if mapped_lang == u32::MAX {
+            0
+        } else {
+            mapped_lang
+        };
+        let mapped_fam = fam_remap
+            .get(rec.font_family_slice_id as usize)
+            .copied()
+            .unwrap_or(0);
+        rec.font_family_slice_id = if mapped_fam == u32::MAX {
+            0
+        } else {
+            mapped_fam
+        };
         let (nm, noff) = remap_cold_pool_ref(
             rec.cold_active_mask,
             rec.cold_pool_offset,
@@ -356,7 +386,10 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
     for rec in &mut new_hot_non_inh {
         for slot in 0..HOT_NON_INH_SCALAR_COUNT {
             if get_scalar_kind(&rec.scalar_kinds, slot) == KIND_LENGTH_PCT {
-                let mapped = lp_remap.get(rec.scalars[slot] as usize).copied().unwrap_or(0);
+                let mapped = lp_remap
+                    .get(rec.scalars[slot] as usize)
+                    .copied()
+                    .unwrap_or(0);
                 rec.scalars[slot] = if mapped == u32::MAX { 0 } else { mapped };
             }
         }
@@ -390,7 +423,10 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
     for &h in &arena.handles {
         let mut cur = h.rule_node_id();
         let mut steps = 0usize;
-        while cur != RULE_NODE_UNSHARED && cur < arena.rule_nodes.len() as u32 && steps < arena.rule_nodes.len() {
+        while cur != RULE_NODE_UNSHARED
+            && cur < arena.rule_nodes.len() as u32
+            && steps < arena.rule_nodes.len()
+        {
             if rn_live[cur as usize] {
                 break;
             }
@@ -412,14 +448,20 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
             node.parent = if mp == u32::MAX { 0 } else { mp };
         }
         if node.static_non_inh_id != u32::MAX {
-            let mapped = non_inh_remap.get(node.static_non_inh_id as usize).copied().unwrap_or(u32::MAX);
+            let mapped = non_inh_remap
+                .get(node.static_non_inh_id as usize)
+                .copied()
+                .unwrap_or(u32::MAX);
             node.static_non_inh_id = mapped;
         }
         let nid = new_rule_nodes.len() as u32;
         rn_remap[old_id] = nid;
         new_rule_nodes.push(node);
         if nid > 0 {
-            new_rn_index.push(hash_rule_node_key(node.parent, node.rule_idx, node.imp_pass), nid);
+            new_rn_index.push(
+                hash_rule_node_key(node.parent, node.rule_idx, node.imp_pass),
+                nid,
+            );
         }
     }
     if new_rule_nodes.is_empty() {
@@ -452,8 +494,14 @@ pub(crate) fn compact_live_impl(arena: &mut StyleArena) {
     }
 
     for h in &mut arena.handles {
-        let ni = inh_remap.get(h.inherited_id() as usize).copied().unwrap_or(0);
-        let nni = non_inh_remap.get(h.non_inherited_id() as usize).copied().unwrap_or(0);
+        let ni = inh_remap
+            .get(h.inherited_id() as usize)
+            .copied()
+            .unwrap_or(0);
+        let nni = non_inh_remap
+            .get(h.non_inherited_id() as usize)
+            .copied()
+            .unwrap_or(0);
         let old_rn = h.rule_node_id();
         let nrn = if old_rn == RULE_NODE_UNSHARED {
             RULE_NODE_UNSHARED

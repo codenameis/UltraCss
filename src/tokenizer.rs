@@ -645,7 +645,10 @@ impl RelLengthUnit {
 
 /// Zero-allocation stack ASCII lowercasing utility (`None` if `s.len() > N`).
 #[inline]
-pub(crate) fn ascii_lower_buf<'a, const N: usize>(s: &str, buf: &'a mut [u8; N]) -> Option<&'a str> {
+pub(crate) fn ascii_lower_buf<'a, const N: usize>(
+    s: &str,
+    buf: &'a mut [u8; N],
+) -> Option<&'a str> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     if len > N {

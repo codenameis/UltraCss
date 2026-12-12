@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use super::format_trim_float;
 use crate::calc::{CalcContext, eval_angle_math_deg, eval_length_math, eval_pure_number_math};
 use crate::color::{
     ColorEvalContext, CssColor, Rgba8, parse_css_color_with_ctx, uses_deferred_color,
@@ -9,7 +10,6 @@ use crate::tokenizer::{
     advance_escape, ascii_lower_buf, contains_any_math_fn, contains_ascii_ci, is_css_ident_byte,
     is_css_math_fn_name, utf8_char_len,
 };
-use super::format_trim_float;
 
 const FLOAT_ROUND_EPSILON: f32 = 1e-4;
 const MAX_RESOLVE_DEPTH: usize = 16;
@@ -204,11 +204,7 @@ fn scan_fn_call<'a>(src: &'a str, bytes: &[u8], start: usize) -> Option<(&'a str
                 return Some((src.get(start..open)?, open, i));
             }
         }
-        i += if b >= 0x80 {
-            utf8_char_len(src, i)
-        } else {
-            1
-        };
+        i += if b >= 0x80 { utf8_char_len(src, i) } else { 1 };
     }
     None
 }

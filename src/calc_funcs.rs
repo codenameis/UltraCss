@@ -135,7 +135,11 @@ impl<'a> Parser<'a> {
                     Some(CalcPair {
                         px: if a.has_dim { a.px.abs() } else { 0.0 },
                         pct: if a.has_pct { a.pct.abs() } else { 0.0 },
-                        num: if a.has_angle || a.is_scalar() { a.num.abs() } else { 0.0 },
+                        num: if a.has_angle || a.is_scalar() {
+                            a.num.abs()
+                        } else {
+                            0.0
+                        },
                         has_dim: a.has_dim,
                         has_pct: a.has_pct,
                         has_angle: a.has_angle,
@@ -241,7 +245,11 @@ impl<'a> Parser<'a> {
                 }
             }
             "log" if (1..=2).contains(&args.len()) && args.iter().all(|a| a.is_scalar()) => {
-                let res = if args.len() == 2 { args[0].num.log(args[1].num) } else { args[0].num.ln() };
+                let res = if args.len() == 2 {
+                    args[0].num.log(args[1].num)
+                } else {
+                    args[0].num.ln()
+                };
                 Some(CalcPair::scalar(res))
             }
             "exp" if args.len() == 1 && args[0].is_scalar() => {

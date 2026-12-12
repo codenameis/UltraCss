@@ -2,8 +2,8 @@ use crate::arena::StyleArena;
 use crate::invalidation_map::{
     INV_DESC_ALL_MASK, INV_DESC_ATTR, INV_HAS_ANCESTOR, INV_HAS_ANCESTOR_PREV_ALL,
     INV_HAS_ANCESTOR_PREV_NEXT, INV_HAS_PREV_ALL, INV_HAS_PREV_NEXT, INV_HAS_SUBTREE,
-    INV_SIB_NEXT_ALL_MASK, INV_SIB_NEXT_ATTR, INV_SIB_NEXT_DESC, INV_SIB_SUBSEQ_ALL_MASK,
-    INV_SIB_SUBSEQ_ATTR, INV_SIB_SUBSEQ_DESC,
+    INV_SIB_NEXT_ALL_MASK, INV_SIB_NEXT_ATTR, INV_SIB_NEXT_DESC, INV_SIB_PREV_ALL,
+    INV_SIB_PREV_DESC, INV_SIB_SUBSEQ_ALL_MASK, INV_SIB_SUBSEQ_ATTR, INV_SIB_SUBSEQ_DESC,
 };
 pub use crate::invalidation_map::{InvalidationIndex, InvalidationMap};
 use crate::parser::Stylesheet;
@@ -15,18 +15,51 @@ const MAX_SIBLING_INVALIDATION: usize = 4096;
 /// Granular DOM / style mutation passed to precision invalidation and `StyleEngine::restyle_mutations_into`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomMutation {
-    ClassChanged { node: usize, class_atom: u32 },
-    ClassDelta { node: usize, added: u32, removed: u32 },
-    AttrChanged { node: usize, attr_atom: u32 },
-    AttrDelta { node: usize, attr_atom: u32 },
-    IdChanged { node: usize, id_atom: u32 },
-    PseudoChanged { node: usize, flipped_mask: u32 },
-    PseudoDelta { node: usize, old_mask: u32, new_mask: u32 },
-    InlineStyleChanged { node: usize },
-    InlineStyle { node: usize },
-    CustomVarOnly { node: usize },
-    TreeStructureChanged { node: usize },
-    Children { parent: usize },
+    ClassChanged {
+        node: usize,
+        class_atom: u32,
+    },
+    ClassDelta {
+        node: usize,
+        added: u32,
+        removed: u32,
+    },
+    AttrChanged {
+        node: usize,
+        attr_atom: u32,
+    },
+    AttrDelta {
+        node: usize,
+        attr_atom: u32,
+    },
+    IdChanged {
+        node: usize,
+        id_atom: u32,
+    },
+    PseudoChanged {
+        node: usize,
+        flipped_mask: u32,
+    },
+    PseudoDelta {
+        node: usize,
+        old_mask: u32,
+        new_mask: u32,
+    },
+    InlineStyleChanged {
+        node: usize,
+    },
+    InlineStyle {
+        node: usize,
+    },
+    CustomVarOnly {
+        node: usize,
+    },
+    TreeStructureChanged {
+        node: usize,
+    },
+    Children {
+        parent: usize,
+    },
 }
 
 /// Summary returned by [`crate::cascade::StyleEngine::restyle_dirty`].
@@ -66,7 +99,11 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                     dirty_out,
                 );
             }
-            DomMutation::ClassDelta { node, added, removed } => {
+            DomMutation::ClassDelta {
+                node,
+                added,
+                removed,
+            } => {
                 apply_atom_mutation(
                     node,
                     inv.atom_flags(added) | inv.atom_flags(removed),
@@ -90,20 +127,35 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                     }
                     if inv.sibling_dir_next {
                         flags |= INV_SIB_NEXT_ATTR
-                            | if inv.sibling_dir_next_desc { INV_SIB_NEXT_DESC } else { 0 };
+                            | if inv.sibling_dir_next_desc {
+                                INV_SIB_NEXT_DESC
+                            } else {
+                                0
+                            };
                     }
                     if inv.sibling_dir_subseq {
                         flags |= INV_SIB_SUBSEQ_ATTR
-                            | if inv.sibling_dir_subseq_desc { INV_SIB_SUBSEQ_DESC } else { 0 };
+                            | if inv.sibling_dir_subseq_desc {
+                                INV_SIB_SUBSEQ_DESC
+                            } else {
+                                0
+                            };
+                    }
+                    if inv.sibling_dir_prev_all {
+                        flags |= INV_SIB_PREV_ALL
+                            | if inv.sibling_dir_prev_all_desc {
+                                INV_SIB_PREV_DESC
+                            } else {
+                                0
+                            };
                     }
                     if (inv.has_pseudos & PseudoState::RTL) != 0 {
+                        flags |= INV_DESC_ATTR;
+                        if inv.has_in_anc_subtree || inv.has_in_sib_next || inv.has_in_sib_subseq {
+                            flags |= INV_HAS_SUBTREE;
+                        }
                         if inv.has_any_has_ancestor {
-                            flags |= INV_HAS_ANCESTOR
-                                | if inv.has_in_anc_subtree || inv.has_in_sib_next || inv.has_in_sib_subseq {
-                                    INV_HAS_SUBTREE
-                                } else {
-                                    0
-                                };
+                            flags |= INV_HAS_ANCESTOR;
                         }
                         if inv.has_any_has_prev_all {
                             flags |= INV_HAS_PREV_ALL;
@@ -117,15 +169,7 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                         }
                     }
                 }
-                apply_atom_mutation(
-                    node,
-                    flags,
-                    inv,
-                    &get_elem,
-                    visited_epoch,
-                    epoch,
-                    dirty_out,
-                );
+                apply_atom_mutation(node, flags, inv, &get_elem, visited_epoch, epoch, dirty_out);
             }
             DomMutation::IdChanged { node, id_atom } => {
                 apply_atom_mutation(
@@ -139,9 +183,21 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                 );
             }
             DomMutation::PseudoChanged { node, flipped_mask } => {
-                apply_pseudo_mutation(node, flipped_mask, inv, &get_elem, visited_epoch, epoch, dirty_out);
+                apply_pseudo_mutation(
+                    node,
+                    flipped_mask,
+                    inv,
+                    &get_elem,
+                    visited_epoch,
+                    epoch,
+                    dirty_out,
+                );
             }
-            DomMutation::PseudoDelta { node, old_mask, new_mask } => {
+            DomMutation::PseudoDelta {
+                node,
+                old_mask,
+                new_mask,
+            } => {
                 apply_pseudo_mutation(
                     node,
                     old_mask ^ new_mask,
@@ -186,6 +242,19 @@ pub fn collect_mutations_closure_with_scratch<'a, E, F>(
                 if let Some(elem) = get_elem(node) {
                     enqueue_subtree(elem, visited_epoch, epoch, dirty_out);
                     enqueue_next_siblings(elem, true, true, visited_epoch, epoch, dirty_out);
+                    if inv.any_prev_sibling {
+                        enqueue_prev_siblings(
+                            elem,
+                            true,
+                            inv.has_any_prev_sib_desc,
+                            false,
+                            false,
+                            false,
+                            visited_epoch,
+                            epoch,
+                            dirty_out,
+                        );
+                    }
                     enqueue_has_invalidations(
                         elem,
                         true,
@@ -231,8 +300,25 @@ fn apply_pseudo_mutation<'a, E, F>(
         } else if sib_next {
             enqueue_next_siblings(elem, false, sib_next_desc, visited_epoch, epoch, dirty_out);
         }
-        if !sib_subseq_desc && sib_next_desc && let Some(ns) = elem.next_sibling() {
+        if !sib_subseq_desc
+            && sib_next_desc
+            && let Some(ns) = elem.next_sibling()
+        {
             enqueue_subtree(ns, visited_epoch, epoch, dirty_out);
+        }
+        if (flipped_mask & inv.sibling_prev_all_pseudos) != 0 {
+            let prev_desc = (flipped_mask & inv.sibling_prev_all_desc_pseudos) != 0;
+            enqueue_prev_siblings(
+                elem,
+                true,
+                prev_desc,
+                false,
+                false,
+                false,
+                visited_epoch,
+                epoch,
+                dirty_out,
+            );
         }
         if (flipped_mask & inv.has_pseudos) != 0 {
             enqueue_has_invalidations(
@@ -321,6 +407,19 @@ pub(crate) fn collect_dirty_closure_with_scratch<'a, E, F>(
                 enqueue_subtree(ns, epoch_marks, epoch, dirty_out);
             }
         }
+        if inv.any_prev_sibling {
+            enqueue_prev_siblings(
+                elem,
+                true,
+                inv.has_any_prev_sib_desc,
+                false,
+                false,
+                false,
+                epoch_marks,
+                epoch,
+                dirty_out,
+            );
+        }
 
         enqueue_has_invalidations(
             elem,
@@ -340,7 +439,7 @@ pub(crate) fn collect_dirty_closure_with_scratch<'a, E, F>(
 
 fn apply_atom_mutation<'a, E: ElementView<'a>, F: Fn(usize) -> Option<E>>(
     node: usize,
-    flags: u16,
+    flags: u32,
     inv: &InvalidationMap,
     get_elem: &F,
     epoch_marks: &mut Vec<u32>,
@@ -364,8 +463,24 @@ fn apply_atom_mutation<'a, E: ElementView<'a>, F: Fn(usize) -> Option<E>>(
     } else if (flags & INV_SIB_NEXT_ALL_MASK) != 0 {
         enqueue_next_siblings(elem, false, next_desc, epoch_marks, epoch, dirty_out);
     }
-    if !subseq_desc && next_desc && let Some(ns) = elem.next_sibling() {
+    if !subseq_desc
+        && next_desc
+        && let Some(ns) = elem.next_sibling()
+    {
         enqueue_subtree(ns, epoch_marks, epoch, dirty_out);
+    }
+    if (flags & INV_SIB_PREV_ALL) != 0 {
+        enqueue_prev_siblings(
+            elem,
+            true,
+            (flags & INV_SIB_PREV_DESC) != 0,
+            false,
+            false,
+            false,
+            epoch_marks,
+            epoch,
+            dirty_out,
+        );
     }
     enqueue_has_invalidations(
         elem,
@@ -402,12 +517,41 @@ fn enqueue_has_invalidations<'a, E: ElementView<'a>>(
     let sib_desc = allow_non_subject && inv.has_in_sib_desc;
 
     if has_prev_all {
-        enqueue_prev_siblings(elem, true, anc_subtree, sib_next, sib_subseq, sib_desc, marks, epoch, dirty_out);
+        enqueue_prev_siblings(
+            elem,
+            true,
+            anc_subtree,
+            sib_next,
+            sib_subseq,
+            sib_desc,
+            marks,
+            epoch,
+            dirty_out,
+        );
     } else if has_prev_next {
-        enqueue_prev_siblings(elem, false, anc_subtree, sib_next, sib_subseq, sib_desc, marks, epoch, dirty_out);
+        enqueue_prev_siblings(
+            elem,
+            false,
+            anc_subtree,
+            sib_next,
+            sib_subseq,
+            sib_desc,
+            marks,
+            epoch,
+            dirty_out,
+        );
     }
     if has_anc {
-        enqueue_ancestors(elem, anc_subtree, sib_next, sib_subseq, sib_desc, marks, epoch, dirty_out);
+        enqueue_ancestors(
+            elem,
+            anc_subtree,
+            sib_next,
+            sib_subseq,
+            sib_desc,
+            marks,
+            epoch,
+            dirty_out,
+        );
     }
     if has_anc_prev_all || has_anc_prev_next {
         enqueue_ancestor_prev_siblings(
@@ -462,9 +606,7 @@ fn enqueue_anchor_siblings<'a, E: ElementView<'a>>(
         enqueue_next_siblings(anchor, true, sib_desc, marks, epoch, dirty_out);
     } else if sib_next {
         enqueue_next_siblings(anchor, false, sib_desc, marks, epoch, dirty_out);
-        if sib_desc
-            && let Some(ns) = anchor.next_sibling()
-        {
+        if sib_desc && let Some(ns) = anchor.next_sibling() {
             enqueue_subtree(ns, marks, epoch, dirty_out);
         }
     }
@@ -526,7 +668,17 @@ fn enqueue_ancestor_prev_siblings<'a, E: ElementView<'a>>(
     while let Some(a) = anc
         && steps < 65_536
     {
-        enqueue_prev_siblings(a, all_preceding, anc_subtree, sib_next, sib_subseq, sib_desc, marks, epoch, dirty_out);
+        enqueue_prev_siblings(
+            a,
+            all_preceding,
+            anc_subtree,
+            sib_next,
+            sib_subseq,
+            sib_desc,
+            marks,
+            epoch,
+            dirty_out,
+        );
         anc = a.parent();
         steps += 1;
     }

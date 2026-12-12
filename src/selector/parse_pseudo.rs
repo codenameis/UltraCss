@@ -1,4 +1,7 @@
-use crate::tokenizer::{ascii_lower_buf, decode_css_escape, unescape_css_ident};
+use crate::tokenizer::{
+    advance_escape, ascii_lower_buf, decode_css_escape, is_css_ident_byte, unescape_css_ident,
+    utf8_char_len,
+};
 
 use super::atom::AtomTable;
 use super::bytecode::{AttrOp, OpTag, PseudoElement, SelectorPool, pack_op_header};
@@ -103,7 +106,11 @@ pub(super) fn push_fn_pseudo(
                 out.push(pack_op_header(OpTag::Unsupported, 0, 0));
                 return;
             }
-            if matches!(nlow, "not" | "has") && (has_empty || !subs.iter().all(|s| s.valid)) {
+            if matches!(nlow, "not" | "has")
+                && (has_empty
+                    || subs.len() != raw_items.len()
+                    || !subs.iter().all(|s| s.valid))
+            {
                 *valid = false;
                 out.push(pack_op_header(OpTag::Unsupported, 0, 0));
                 return;
@@ -166,8 +173,26 @@ pub(super) fn push_fn_pseudo(
                 out.push(pack_op_header(OpTag::Unsupported, 0, 0));
             }
         }
-        "nth-child" => push_nth(inner, OpTag::NthChild, false, out, valid),
-        "nth-last-child" => push_nth(inner, OpTag::NthChild, true, out, valid),
+        "nth-child" => push_nth_child(
+            inner,
+            false,
+            atoms,
+            pool,
+            out,
+            valid,
+            ctx,
+            hit_depth_limit,
+        ),
+        "nth-last-child" => push_nth_child(
+            inner,
+            true,
+            atoms,
+            pool,
+            out,
+            valid,
+            ctx,
+            hit_depth_limit,
+        ),
         "nth-of-type" => push_nth(inner, OpTag::NthOfType, false, out, valid),
         "nth-last-of-type" => push_nth(inner, OpTag::NthOfType, true, out, valid),
         _ => {
@@ -175,6 +200,113 @@ pub(super) fn push_fn_pseudo(
             out.push(pack_op_header(OpTag::Unsupported, 0, 0));
         }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn push_nth_child(
+    inner: &str,
+    from_end: bool,
+    atoms: &mut AtomTable,
+    pool: &mut SelectorPool,
+    out: &mut Vec<u32>,
+    valid: &mut bool,
+    ctx: ParseCtx,
+    hit_depth_limit: &mut bool,
+) {
+    let Some((anb_raw, sel_raw)) = split_nth_of_clause(inner) else {
+        push_nth(inner, OpTag::NthChild, from_end, out, valid);
+        return;
+    };
+    let sel_trimmed = sel_raw.trim();
+    let Some((a, b)) = parse_an_plus_b(anb_raw) else {
+        *valid = false;
+        out.push(pack_op_header(OpTag::Unsupported, 0, 0));
+        return;
+    };
+    if sel_trimmed.is_empty() {
+        *valid = false;
+        out.push(pack_op_header(OpTag::Unsupported, 0, 0));
+        return;
+    }
+    let raw_items = split_top_level(sel_trimmed, b',');
+    let has_empty = raw_items.is_empty() || raw_items.iter().any(|it| it.trim().is_empty());
+    let sub_ctx = ParseCtx {
+        depth: ctx.depth + 1,
+        allow_relative: false,
+        in_has: ctx.in_has,
+    };
+    let subs = parse_list_inner(sel_trimmed, atoms, pool, sub_ctx, hit_depth_limit);
+    if has_empty
+        || subs.is_empty()
+        || subs.len() != raw_items.len()
+        || subs
+            .iter()
+            .any(|s| !s.valid || s.pseudo_element != PseudoElement::None)
+    {
+        *valid = false;
+        out.push(pack_op_header(OpTag::Unsupported, 0, 0));
+        return;
+    }
+    let lid = pool.push_sub_list(&subs);
+    out.push(pack_op_header(OpTag::NthChildOf, u8::from(from_end), 0));
+    out.push(a as u32);
+    out.push(b as u32);
+    out.push(lid);
+}
+
+fn split_nth_of_clause(inner: &str) -> Option<(&str, &str)> {
+    let bytes = inner.as_bytes();
+    let mut depth_paren = 0usize;
+    let mut depth_bracket = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = advance_escape(inner, bytes, i);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += if b >= 0x80 {
+                utf8_char_len(inner, i)
+            } else {
+                1
+            };
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'(' => depth_paren += 1,
+            b')' => depth_paren = depth_paren.saturating_sub(1),
+            b'[' => depth_bracket += 1,
+            b']' => depth_bracket = depth_bracket.saturating_sub(1),
+            _ if depth_paren == 0
+                && depth_bracket == 0
+                && i > 0
+                && bytes[i - 1].is_ascii_whitespace()
+                && bytes
+                    .get(i..i + 2)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"of")) =>
+            {
+                let after = bytes.get(i + 2).copied();
+                let ident_ends = after
+                    .is_none_or(|nx| nx.is_ascii_whitespace() || (!is_css_ident_byte(nx) && nx != b'\\'));
+                if ident_ends {
+                    return Some((inner.get(..i)?, inner.get(i + 2..)?));
+                }
+            }
+            _ => {}
+        }
+        i += if b >= 0x80 {
+            utf8_char_len(inner, i)
+        } else {
+            1
+        };
+    }
+    None
 }
 
 fn push_nth(inner: &str, tag: OpTag, from_end: bool, out: &mut Vec<u32>, valid: &mut bool) {

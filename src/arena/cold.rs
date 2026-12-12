@@ -7,7 +7,7 @@ use crate::registry::{
 };
 use crate::values::{ComputedValue, ShadowLayer, parse_computed_value};
 
-use super::index::{BucketIndex, hash_u64_pair, hash_u32_slice};
+use super::index::{BucketIndex, hash_u32_slice, hash_u64_pair};
 
 /// Compact custom property environment entry (`(name_atom, text_id)` slice).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,22 +75,66 @@ pub(crate) struct ColdInhSlot {
 impl ColdInhSlot {
     pub(crate) fn from_computed(cv: ComputedValue) -> Self {
         match cv {
-            ComputedValue::NoneVal => Self { tag: ColdInhTag::NoneVal, a: 0, b: 0 },
-            ComputedValue::Auto => Self { tag: ColdInhTag::Auto, a: 0, b: 0 },
-            ComputedValue::Normal => Self { tag: ColdInhTag::Normal, a: 0, b: 0 },
-            ComputedValue::Keyword(k) => Self { tag: ColdInhTag::Keyword, a: u32::from(k), b: 0 },
-            ComputedValue::LengthPx(v) => Self { tag: ColdInhTag::LengthPx, a: v.to_bits(), b: 0 },
-            ComputedValue::Percentage(p) => Self { tag: ColdInhTag::Percentage, a: p.to_bits(), b: 0 },
-            ComputedValue::Integer(i) => Self { tag: ColdInhTag::Integer, a: i as u32, b: 0 },
-            ComputedValue::Color(CssColor::Rgba(c)) => Self { tag: ColdInhTag::ColorRgba, a: c.0, b: 0 },
-            ComputedValue::Color(CssColor::CurrentColor) => Self { tag: ColdInhTag::CurrentColor, a: 0, b: 0 },
-            ComputedValue::InternedText(tid) => Self { tag: ColdInhTag::InternedText, a: tid, b: 0 },
+            ComputedValue::NoneVal => Self {
+                tag: ColdInhTag::NoneVal,
+                a: 0,
+                b: 0,
+            },
+            ComputedValue::Auto => Self {
+                tag: ColdInhTag::Auto,
+                a: 0,
+                b: 0,
+            },
+            ComputedValue::Normal => Self {
+                tag: ColdInhTag::Normal,
+                a: 0,
+                b: 0,
+            },
+            ComputedValue::Keyword(k) => Self {
+                tag: ColdInhTag::Keyword,
+                a: u32::from(k),
+                b: 0,
+            },
+            ComputedValue::LengthPx(v) => Self {
+                tag: ColdInhTag::LengthPx,
+                a: v.to_bits(),
+                b: 0,
+            },
+            ComputedValue::Percentage(p) => Self {
+                tag: ColdInhTag::Percentage,
+                a: p.to_bits(),
+                b: 0,
+            },
+            ComputedValue::Integer(i) => Self {
+                tag: ColdInhTag::Integer,
+                a: i as u32,
+                b: 0,
+            },
+            ComputedValue::Color(CssColor::Rgba(c)) => Self {
+                tag: ColdInhTag::ColorRgba,
+                a: c.0,
+                b: 0,
+            },
+            ComputedValue::Color(CssColor::CurrentColor) => Self {
+                tag: ColdInhTag::CurrentColor,
+                a: 0,
+                b: 0,
+            },
+            ComputedValue::InternedText(tid) => Self {
+                tag: ColdInhTag::InternedText,
+                a: tid,
+                b: 0,
+            },
             ComputedValue::LengthPct { px, pct } => Self {
                 tag: ColdInhTag::LengthPct,
                 a: px.to_bits(),
                 b: pct.to_bits(),
             },
-            ComputedValue::Number(v) => Self { tag: ColdInhTag::Number, a: v.to_bits(), b: 0 },
+            ComputedValue::Number(v) => Self {
+                tag: ColdInhTag::Number,
+                a: v.to_bits(),
+                b: 0,
+            },
             _ => Self::default(),
         }
     }
@@ -235,8 +279,14 @@ pub(crate) fn hash_custom_pairs(pairs: &[CustomVarPair]) -> u64 {
 pub(crate) fn hash_shadow_layers(layers: &[ShadowLayer]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     for l in layers {
-        h = hash_u64_pair(h, (u64::from(l.offset_x.to_bits()) << 32) | u64::from(l.offset_y.to_bits()));
-        h = hash_u64_pair(h, (u64::from(l.blur.to_bits()) << 32) | u64::from(l.spread.to_bits()));
+        h = hash_u64_pair(
+            h,
+            (u64::from(l.offset_x.to_bits()) << 32) | u64::from(l.offset_y.to_bits()),
+        );
+        h = hash_u64_pair(
+            h,
+            (u64::from(l.blur.to_bits()) << 32) | u64::from(l.spread.to_bits()),
+        );
         h = hash_u64_pair(h, (u64::from(l.color.0) << 1) | u64::from(l.inset));
     }
     h
@@ -315,14 +365,26 @@ pub(crate) fn lookup_cold_item(words: &[u32], target_slot: u16) -> Option<Comput
         if slot == target_slot {
             return match tag {
                 ColdValTag::Keyword => Some(ComputedValue::Keyword(*words.get(i + 1)? as u16)),
-                ColdValTag::LengthPx => Some(ComputedValue::LengthPx(f32::from_bits(*words.get(i + 1)?))),
-                ColdValTag::Percentage => Some(ComputedValue::Percentage(f32::from_bits(*words.get(i + 1)?))),
-                ColdValTag::Number => Some(ComputedValue::Number(f32::from_bits(*words.get(i + 1)?))),
+                ColdValTag::LengthPx => {
+                    Some(ComputedValue::LengthPx(f32::from_bits(*words.get(i + 1)?)))
+                }
+                ColdValTag::Percentage => Some(ComputedValue::Percentage(f32::from_bits(
+                    *words.get(i + 1)?,
+                ))),
+                ColdValTag::Number => {
+                    Some(ComputedValue::Number(f32::from_bits(*words.get(i + 1)?)))
+                }
                 ColdValTag::Integer => Some(ComputedValue::Integer(*words.get(i + 1)? as i32)),
-                ColdValTag::ColorRgba => Some(ComputedValue::Color(CssColor::Rgba(Rgba8(*words.get(i + 1)?)))),
+                ColdValTag::ColorRgba => Some(ComputedValue::Color(CssColor::Rgba(Rgba8(
+                    *words.get(i + 1)?,
+                )))),
                 ColdValTag::CurrentColor => Some(ComputedValue::Color(CssColor::CurrentColor)),
-                ColdValTag::AngleDeg => Some(ComputedValue::AngleDeg(f32::from_bits(*words.get(i + 1)?))),
-                ColdValTag::TimeMs => Some(ComputedValue::TimeMs(f32::from_bits(*words.get(i + 1)?))),
+                ColdValTag::AngleDeg => {
+                    Some(ComputedValue::AngleDeg(f32::from_bits(*words.get(i + 1)?)))
+                }
+                ColdValTag::TimeMs => {
+                    Some(ComputedValue::TimeMs(f32::from_bits(*words.get(i + 1)?)))
+                }
                 ColdValTag::InternedText => Some(ComputedValue::InternedText(*words.get(i + 1)?)),
                 ColdValTag::ShadowList => Some(ComputedValue::ShadowList(*words.get(i + 1)?)),
                 ColdValTag::Ratio => Some(ComputedValue::Ratio(
@@ -356,7 +418,8 @@ pub(crate) fn iter_cold_items(words: &[u32], mut cb: impl FnMut(u16, ComputedVal
     while let Some(&hdr) = words.get(i) {
         let slot = (hdr >> 16) as u16;
         let extra = (hdr & 0xFF) as usize;
-        if let Some(cv) = lookup_cold_item(&words[i..i + 1 + extra.min(words.len() - i - 1)], slot) {
+        if let Some(cv) = lookup_cold_item(&words[i..i + 1 + extra.min(words.len() - i - 1)], slot)
+        {
             cb(slot, cv);
         }
         i += 1 + extra;
@@ -405,7 +468,10 @@ pub(crate) fn copy_cold_items_remapped(
                 let mapped = str_remap.get(out[dst + 1] as usize).copied().unwrap_or(0);
                 out[dst + 1] = if mapped == u32::MAX { 0 } else { mapped };
             } else if tag == ColdValTag::ShadowList {
-                let mapped = shadow_remap.get(out[dst + 1] as usize).copied().unwrap_or(0);
+                let mapped = shadow_remap
+                    .get(out[dst + 1] as usize)
+                    .copied()
+                    .unwrap_or(0);
                 out[dst + 1] = if mapped == u32::MAX { 0 } else { mapped };
             }
         }

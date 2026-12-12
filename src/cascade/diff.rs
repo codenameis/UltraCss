@@ -123,7 +123,11 @@ fn diff_style_pair_sparse(
             arena.hot_inherited.get(new_inh_id as usize),
         )
     {
-        for (w, &pids) in HOT_INH_KW_WORD_PROPS.iter().take(HOT_INH_KW_WORDS).enumerate() {
+        for (w, &pids) in HOT_INH_KW_WORD_PROPS
+            .iter()
+            .take(HOT_INH_KW_WORDS)
+            .enumerate()
+        {
             if old_inh.keywords[w] != new_inh.keywords[w] {
                 for &pid_raw in pids {
                     if let Some(desc) = DESCRIPTORS.get(pid_raw as usize)

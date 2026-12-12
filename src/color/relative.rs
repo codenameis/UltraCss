@@ -96,9 +96,11 @@ pub(super) fn parse_relative_color(
                 ("alpha", origin_alpha),
             ];
             let h = eval_channel_expr(ch_parts[0], &vars, 1.0, true)?;
-            let s = (eval_channel_expr(ch_parts[1], &vars, PCT_SCALE_FULL, false)? * PCT_TO_FRACTION)
+            let s = (eval_channel_expr(ch_parts[1], &vars, PCT_SCALE_FULL, false)?
+                * PCT_TO_FRACTION)
                 .clamp(0.0, 1.0);
-            let l = (eval_channel_expr(ch_parts[2], &vars, PCT_SCALE_FULL, false)? * PCT_TO_FRACTION)
+            let l = (eval_channel_expr(ch_parts[2], &vars, PCT_SCALE_FULL, false)?
+                * PCT_TO_FRACTION)
                 .clamp(0.0, 1.0);
             let a = resolve_rel_alpha(slash_alpha, origin_alpha, &vars)?;
             let [sr, sg, sb] = hsl_to_srgb(h, s, l);
@@ -131,12 +133,7 @@ pub(super) fn parse_relative_color(
         }
         RelativeSpace::Lab => {
             let [l0, a0, b0] = rgba8_to_lab(origin);
-            let vars = [
-                ("l", l0),
-                ("a", a0),
-                ("b", b0),
-                ("alpha", origin_alpha),
-            ];
+            let vars = [("l", l0), ("a", a0), ("b", b0), ("alpha", origin_alpha)];
             let l = eval_channel_expr(ch_parts[0], &vars, PCT_SCALE_FULL, false)?.clamp(0.0, 100.0);
             let a_v = eval_channel_expr(ch_parts[1], &vars, LAB_AB_PCT_SCALE, false)?;
             let b_v = eval_channel_expr(ch_parts[2], &vars, LAB_AB_PCT_SCALE, false)?;
@@ -152,12 +149,7 @@ pub(super) fn parse_relative_color(
             } else {
                 b0.atan2(a0).to_degrees().rem_euclid(FULL_CIRCLE_DEG)
             };
-            let vars = [
-                ("l", l0),
-                ("c", c0),
-                ("h", h0),
-                ("alpha", origin_alpha),
-            ];
+            let vars = [("l", l0), ("c", c0), ("h", h0), ("alpha", origin_alpha)];
             let l = eval_channel_expr(ch_parts[0], &vars, PCT_SCALE_FULL, false)?.clamp(0.0, 100.0);
             let c = eval_channel_expr(ch_parts[1], &vars, LCH_C_PCT_SCALE, false)?.max(0.0);
             let h_rad = eval_channel_expr(ch_parts[2], &vars, 1.0, true)?.to_radians();
@@ -167,12 +159,7 @@ pub(super) fn parse_relative_color(
         }
         RelativeSpace::Oklab => {
             let [l0, a0, b0] = rgba8_to_oklab(origin);
-            let vars = [
-                ("l", l0),
-                ("a", a0),
-                ("b", b0),
-                ("alpha", origin_alpha),
-            ];
+            let vars = [("l", l0), ("a", a0), ("b", b0), ("alpha", origin_alpha)];
             let l = eval_channel_expr(ch_parts[0], &vars, 1.0, false)?.clamp(0.0, 1.0);
             let a_v = eval_channel_expr(ch_parts[1], &vars, OKLAB_AB_PCT_SCALE, false)?;
             let b_v = eval_channel_expr(ch_parts[2], &vars, OKLAB_AB_PCT_SCALE, false)?;
@@ -188,12 +175,7 @@ pub(super) fn parse_relative_color(
             } else {
                 b0.atan2(a0).to_degrees().rem_euclid(FULL_CIRCLE_DEG)
             };
-            let vars = [
-                ("l", l0),
-                ("c", c0),
-                ("h", h0),
-                ("alpha", origin_alpha),
-            ];
+            let vars = [("l", l0), ("c", c0), ("h", h0), ("alpha", origin_alpha)];
             let l = eval_channel_expr(ch_parts[0], &vars, 1.0, false)?.clamp(0.0, 1.0);
             let c = eval_channel_expr(ch_parts[1], &vars, OKLAB_AB_PCT_SCALE, false)?.max(0.0);
             let h_rad = eval_channel_expr(ch_parts[2], &vars, 1.0, true)?.to_radians();
@@ -312,12 +294,7 @@ fn split_first_top_token(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn eval_channel_expr(
-    tok: &str,
-    vars: &[(&str, f32)],
-    pct_scale: f32,
-    is_hue: bool,
-) -> Option<f32> {
+fn eval_channel_expr(tok: &str, vars: &[(&str, f32)], pct_scale: f32, is_hue: bool) -> Option<f32> {
     let t = tok.trim();
     if t.is_empty() {
         return None;

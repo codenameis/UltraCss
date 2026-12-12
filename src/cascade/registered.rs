@@ -37,9 +37,9 @@ fn is_effective_active_reg(
     if !sheet.is_media_active(reg.media_idx, env) {
         return false;
     }
-    !registered[idx + 1..]
-        .iter()
-        .any(|later| later.name_atom == reg.name_atom && sheet.is_media_active(later.media_idx, env))
+    !registered[idx + 1..].iter().any(|later| {
+        later.name_atom == reg.name_atom && sheet.is_media_active(later.media_idx, env)
+    })
 }
 
 #[inline]
@@ -84,7 +84,10 @@ fn revert_registered_to_fallback(
             .iter()
             .find(|p| p.name_atom == reg.name_atom)
     {
-        if let Some(ex) = custom_pairs.iter_mut().find(|p| p.name_atom == reg.name_atom) {
+        if let Some(ex) = custom_pairs
+            .iter_mut()
+            .find(|p| p.name_atom == reg.name_atom)
+        {
             ex.text_id = parent_pair.text_id;
         } else {
             custom_pairs.push(*parent_pair);
@@ -95,8 +98,9 @@ fn revert_registered_to_fallback(
         if contains_cq_unit_token(init) {
             *used_cq_runtime = true;
         }
-        let computed = validate_and_compute_registered_value(&reg.syntax, init, calc_ctx, color_ctx)
-            .unwrap_or_else(|| init.to_owned());
+        let computed =
+            validate_and_compute_registered_value(&reg.syntax, init, calc_ctx, color_ctx)
+                .unwrap_or_else(|| init.to_owned());
         let tid = arena.intern_string(&computed)?;
         upsert_custom_pair(custom_pairs, reg.name_atom, tid);
         return Ok(());
@@ -193,7 +197,9 @@ fn resolve_registered_impl(
         return Ok(false);
     }
     scratch.reg_snapshot.clear();
-    scratch.reg_snapshot.extend_from_slice(&scratch.custom_pairs);
+    scratch
+        .reg_snapshot
+        .extend_from_slice(&scratch.custom_pairs);
     scratch.reg_worklist.clear();
 
     for (idx, reg) in sheet.registered_properties.iter().enumerate() {

@@ -1,3 +1,5 @@
+use crate::mem_report::vec_bytes;
+
 const BUCKET_EMPTY: u32 = u32::MAX;
 const INITIAL_BUCKETS: usize = 16;
 
@@ -64,6 +66,13 @@ impl BucketIndex {
         self.buckets.shrink_to_fit();
         self.hashes.shrink_to_fit();
         self.next.shrink_to_fit();
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.buckets)
+            .saturating_add(vec_bytes(&self.hashes))
+            .saturating_add(vec_bytes(&self.next))
     }
 }
 

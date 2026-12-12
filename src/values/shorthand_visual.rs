@@ -73,7 +73,8 @@ pub(super) fn parse_bg_position_layer(tokens: &[&str]) -> Option<(String, String
                         i += 1;
                     }
                     PosTok::HorizKw(edge) => {
-                        if x_val.is_some() && y_val.is_none() && x_val.as_deref() == Some("center") {
+                        if x_val.is_some() && y_val.is_none() && x_val.as_deref() == Some("center")
+                        {
                             y_val = x_val.take();
                         }
                         if x_val.is_some() {
@@ -117,7 +118,8 @@ pub(super) fn parse_bg_position_layer(tokens: &[&str]) -> Option<(String, String
 
 #[inline]
 fn starts_with_ci(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    s.get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
 fn is_bg_size_scalar_tok(tok: &str) -> bool {
@@ -249,10 +251,7 @@ pub(super) fn expand_background(
                     return Err(invalid_shorthand(sid, v));
                 }
                 l_attach = Some(tok);
-            } else if matches!(
-                low,
-                "border-box" | "padding-box" | "content-box" | "text"
-            ) {
+            } else if matches!(low, "border-box" | "padding-box" | "content-box" | "text") {
                 if !l_pos_tokens.is_empty() {
                     l_pos_done = true;
                 }
@@ -329,7 +328,12 @@ pub(super) fn expand_background(
         clips.push(l_clip.unwrap_or("border-box"));
     }
 
-    compile_longhand_subtoken(PropertyId(targets[0]), color.unwrap_or("transparent"), important, pool)?;
+    compile_longhand_subtoken(
+        PropertyId(targets[0]),
+        color.unwrap_or("transparent"),
+        important,
+        pool,
+    )?;
     compile_layered_strs(PropertyId(targets[1]), &images, important, pool)?;
     compile_layered_owned(PropertyId(targets[2]), &repeats, important, pool)?;
     compile_layered_strs(PropertyId(targets[3]), &attaches, important, pool)?;
@@ -393,13 +397,16 @@ pub(super) fn expand_font(
                 | "smaller"
                 | "larger"
         );
-        let is_len_sz = split_number_unit(sz_candidate).is_some_and(|(n, u)| !u.is_empty() || n == 0.0)
+        let is_len_sz = split_number_unit(sz_candidate)
+            .is_some_and(|(n, u)| !u.is_empty() || n == 0.0)
             || (contains_math_fn(sz_candidate)
                 && eval_length_math(sz_candidate, &CalcContext::default()).is_some());
         if is_len_sz || is_size_kw {
             size_idx = Some(idx);
             break;
-        } else if (tok.eq_ignore_ascii_case("italic") || tok.eq_ignore_ascii_case("oblique")) && !seen_style {
+        } else if (tok.eq_ignore_ascii_case("italic") || tok.eq_ignore_ascii_case("oblique"))
+            && !seen_style
+        {
             style = tok;
             seen_style = true;
         } else if tok.eq_ignore_ascii_case("small-caps") && !seen_caps {

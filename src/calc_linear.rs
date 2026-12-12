@@ -281,7 +281,12 @@ impl<'a> LinearParser<'a> {
             }
             return None;
         }
-        if b == b'-' && self.bytes.get(self.pos + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'(') {
+        if b == b'-'
+            && self
+                .bytes
+                .get(self.pos + 1)
+                .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'(')
+        {
             self.pos += 1;
             return Some(self.parse_factor(depth + 1)?.scale(-1.0));
         }
@@ -291,7 +296,9 @@ impl<'a> LinearParser<'a> {
     fn parse_atom(&mut self) -> Option<LinearTerm> {
         self.skip_ws();
         let start = self.pos;
-        if self.pos < self.bytes.len() && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-') {
+        if self.pos < self.bytes.len()
+            && (self.bytes[self.pos] == b'+' || self.bytes[self.pos] == b'-')
+        {
             self.pos += 1;
         }
         let mut digits = false;

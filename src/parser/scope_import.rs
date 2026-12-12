@@ -16,7 +16,10 @@ pub(crate) const MAX_SCOPE_ANCESTOR_HOPS: usize = 1024;
 /// Parses `@import <url> [layer | layer(<name>)]? [supports(<cond>)]? <media>?;`.
 pub(crate) fn parse_import_rule(header: &str) -> Option<ImportRule> {
     let trimmed = header.trim();
-    if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("@import")) {
+    if !trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("@import"))
+    {
         return None;
     }
     let raw_after = trimmed.get(7..)?;
@@ -84,7 +87,10 @@ pub(crate) fn parse_scope_rule(
     selector_pool: &mut SelectorPool,
 ) -> Option<ScopeRule> {
     let trimmed = header.trim();
-    if !trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("@scope")) {
+    if !trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("@scope"))
+    {
         return None;
     }
     let after_kw = trimmed.get(6..)?;
@@ -234,7 +240,11 @@ fn is_valid_import_media_tail(media: &str) -> bool {
             if b == q {
                 in_quote = None;
             }
-            i += if b >= 0x80 { utf8_char_len(media, i) } else { 1 };
+            i += if b >= 0x80 {
+                utf8_char_len(media, i)
+            } else {
+                1
+            };
             continue;
         }
         match b {
@@ -246,19 +256,26 @@ fn is_valid_import_media_tail(media: &str) -> bool {
                 }
                 depth -= 1;
             }
-            _ if depth == 0 && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b',') => {
+            _ if depth == 0
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b',') =>
+            {
                 let tail = media.get(i..).unwrap_or("");
                 if starts_with_ci(tail, "layer(")
                     || starts_with_ci(tail, "supports(")
-                    || strip_ci_word(tail, "layer")
-                        .is_some_and(|r| r.trim_start().is_empty() || r.trim_start().starts_with(','))
+                    || strip_ci_word(tail, "layer").is_some_and(|r| {
+                        r.trim_start().is_empty() || r.trim_start().starts_with(',')
+                    })
                 {
                     return false;
                 }
             }
             _ => {}
         }
-        i += if b >= 0x80 { utf8_char_len(media, i) } else { 1 };
+        i += if b >= 0x80 {
+            utf8_char_len(media, i)
+        } else {
+            1
+        };
     }
     depth == 0 && in_quote.is_none()
 }

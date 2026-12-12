@@ -16,7 +16,8 @@ use crate::registry::{
     LONGHAND_COUNT, PROP_DIRECTION, PROP_UNICODE_BIDI, PropertyId, SH_ALL, SH_ANIMATION,
     SH_BACKGROUND, SH_BG_POSITION, SH_BORDER_3, SH_BORDER_FULL, SH_FLEX, SH_FLEX_FLOW, SH_FONT,
     SH_FONT_VARIANT, SH_FOUR_SIDES, SH_GRID, SH_GRID_AREA, SH_GRID_LINE_PAIR, SH_GRID_TEMPLATE,
-    SH_RADIUS, SH_SEQUENCE, SH_TEXT_DECORATION, SH_TRANSITION, SH_TWO_AXIS, SH_WHITE_SPACE,
+    SH_RADIUS, SH_SEQUENCE, SH_TEXT_BOX, SH_TEXT_DECORATION, SH_TRANSITION, SH_TWO_AXIS,
+    SH_WHITE_SPACE,
     SHORTHANDS, ShorthandId, descriptor, find_keyword, initial_value_str, property_name,
     shorthand_name, shorthand_targets,
 };
@@ -114,6 +115,7 @@ pub(crate) fn compile_shorthand(
         SH_GRID_TEMPLATE | SH_GRID => expand_grid_template(sid, targets, v, important, pool),
         SH_SEQUENCE => expand_sequence(sid, targets, v, important, pool),
         SH_WHITE_SPACE => expand_white_space(sid, targets, v, important, pool),
+        SH_TEXT_BOX => expand_text_box(sid, targets, v, important, pool),
         SH_TEXT_DECORATION => expand_text_decoration(sid, targets, v, important, pool),
         _ => Err(invalid_shorthand(sid, v)),
     }
@@ -269,7 +271,8 @@ fn expand_border(
                 || tok.eq_ignore_ascii_case("medium")
                 || tok.eq_ignore_ascii_case("thick")
                 || split_number_unit(tok).is_some_and(|(n, _)| n >= 0.0)
-                || (contains_math_fn(tok) && eval_length_math(tok, &CalcContext::default()).is_some()))
+                || (contains_math_fn(tok)
+                    && eval_length_math(tok, &CalcContext::default()).is_some()))
         {
             w_tok = Some(tok);
         } else if c_tok.is_none()
@@ -322,10 +325,16 @@ fn expand_flex(
             }
         }
         2 => {
-            if !parts[0].parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0) {
+            if !parts[0]
+                .parse::<f32>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0)
+            {
                 return Err(invalid_shorthand(sid, v));
             }
-            if parts[1].parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0) {
+            if parts[1]
+                .parse::<f32>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0)
+            {
                 (parts[0], parts[1], "0px")
             } else {
                 (parts[0], "1", parts[1])
@@ -357,20 +366,10 @@ fn expand_flex_flow(
     for tok in parts {
         let mut tbuf = [0u8; 16];
         let low = ascii_lower_buf(tok, &mut tbuf).unwrap_or("");
-        if !seen_wrap
-            && matches!(
-                low,
-                "nowrap" | "wrap" | "wrap-reverse"
-            )
-        {
+        if !seen_wrap && matches!(low, "nowrap" | "wrap" | "wrap-reverse") {
             wrap = tok;
             seen_wrap = true;
-        } else if !seen_dir
-            && matches!(
-                low,
-                "row" | "row-reverse" | "column" | "column-reverse"
-            )
-        {
+        } else if !seen_dir && matches!(low, "row" | "row-reverse" | "column" | "column-reverse") {
             dir = tok;
             seen_dir = true;
         } else {
@@ -541,7 +540,9 @@ fn expand_sequence(
                 continue;
             }
             let pid = PropertyId(tid);
-            if let Some(desc) = descriptor(pid) && find_keyword(desc, part).is_some() {
+            if let Some(desc) = descriptor(pid)
+                && find_keyword(desc, part).is_some()
+            {
                 let cp = pool.checkpoint();
                 if compile_longhand_subtoken(pid, part, important, pool).is_ok() {
                     matched_idx = Some(ti);
@@ -610,6 +611,54 @@ fn expand_white_space(
     expand_sequence(sid, targets, v, important, pool)
 }
 
+#[inline]
+fn is_text_box_trim_kw(tok: &str) -> bool {
+    let mut buf = [0u8; 16];
+    matches!(
+        ascii_lower_buf(tok, &mut buf).unwrap_or(""),
+        "none" | "trim-start" | "trim-end" | "trim-both"
+    )
+}
+
+fn expand_text_box(
+    sid: ShorthandId,
+    targets: &[u16],
+    v: &str,
+    important: bool,
+    pool: &mut DeclarationPool,
+) -> Result<(), CssError> {
+    if targets.len() < 2 {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let trimmed = v.trim();
+    if trimmed.eq_ignore_ascii_case("normal") {
+        compile_longhand_subtoken(PropertyId(targets[0]), "none", important, pool)?;
+        compile_longhand_subtoken(PropertyId(targets[1]), "auto", important, pool)?;
+        return Ok(());
+    }
+    let parts = split_top_level_ws(trimmed);
+    if parts.is_empty() || parts.len() > 3 {
+        return Err(invalid_shorthand(sid, v));
+    }
+    let (trim, edge): (&str, String) = if is_text_box_trim_kw(parts[0]) {
+        if parts.len() == 1 {
+            (parts[0], "auto".to_owned())
+        } else {
+            (parts[0], parts[1..].join(" "))
+        }
+    } else if parts.len() >= 2 && is_text_box_trim_kw(parts[parts.len() - 1]) {
+        (parts[parts.len() - 1], parts[..parts.len() - 1].join(" "))
+    } else {
+        ("trim-both", parts.join(" "))
+    };
+    if !super::validators::validate_text_box_edge(&edge) {
+        return Err(invalid_shorthand(sid, v));
+    }
+    compile_longhand_subtoken(PropertyId(targets[0]), trim, important, pool)?;
+    compile_longhand_subtoken(PropertyId(targets[1]), &edge, important, pool)?;
+    Ok(())
+}
+
 fn expand_text_decoration(
     sid: ShorthandId,
     targets: &[u16],
@@ -638,18 +687,12 @@ fn expand_text_decoration(
                 return Err(invalid_shorthand(sid, v));
             }
             saw_none = true;
-        } else if matches!(
-            low,
-            "underline" | "overline" | "line-through" | "blink"
-        ) {
+        } else if matches!(low, "underline" | "overline" | "line-through" | "blink") {
             if saw_none || lines.iter().any(|l| l.eq_ignore_ascii_case(tok)) {
                 return Err(invalid_shorthand(sid, v));
             }
             lines.push(tok);
-        } else if matches!(
-            low,
-            "solid" | "double" | "dotted" | "dashed" | "wavy"
-        ) {
+        } else if matches!(low, "solid" | "double" | "dotted" | "dashed" | "wavy") {
             if style.is_some() {
                 return Err(invalid_shorthand(sid, v));
             }
@@ -680,7 +723,12 @@ fn expand_text_decoration(
         lines.join(" ")
     };
     compile_longhand_subtoken(PropertyId(targets[0]), &line_str, important, pool)?;
-    compile_longhand_subtoken(PropertyId(targets[1]), style.unwrap_or("solid"), important, pool)?;
+    compile_longhand_subtoken(
+        PropertyId(targets[1]),
+        style.unwrap_or("solid"),
+        important,
+        pool,
+    )?;
     compile_longhand_subtoken(
         PropertyId(targets[2]),
         color.unwrap_or("currentcolor"),

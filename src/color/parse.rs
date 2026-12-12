@@ -170,8 +170,7 @@ fn parse_alpha(tok: &str, allow_none: bool) -> Option<u8> {
     } else if let Ok(v) = t.parse::<f32>() {
         v.is_finite().then(|| clamp_u8(v * U8_MAX_F32))
     } else if is_math_fn_call(t) {
-        eval_number_or_pct_math(t, &CalcContext::default(), 1.0)
-            .map(|v| clamp_u8(v * U8_MAX_F32))
+        eval_number_or_pct_math(t, &CalcContext::default(), 1.0).map(|v| clamp_u8(v * U8_MAX_F32))
     } else {
         None
     }

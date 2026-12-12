@@ -350,9 +350,5 @@ pub(super) fn hwb_to_srgb(h_deg: f32, w_frac: f32, b_frac: f32) -> [f32; 3] {
     }
     let rgb = hsl_to_srgb(h_deg, 1.0, 0.5);
     let scale = 1.0 - w - b;
-    [
-        rgb[0] * scale + w,
-        rgb[1] * scale + w,
-        rgb[2] * scale + w,
-    ]
+    [rgb[0] * scale + w, rgb[1] * scale + w, rgb[2] * scale + w]
 }

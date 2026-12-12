@@ -1,10 +1,11 @@
 use crate::calc::CalcContext;
 use crate::color::Rgba8;
 use crate::i18n::FontMetrics;
+use crate::mem_report::{MemoryBreakdown, vec_bytes};
 use crate::registry::{
-    FLAG_INHERITED, GrammarId, PROP_BOX_SHADOW, PropertyId, SG_COLD_BASE,
-    SG_COLD_INH_SUBARENA, SG_HOT_INH_BITFIELD, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR,
-    SG_HOT_NON_INH_BITFIELD, SG_HOT_NON_INH_SCALAR, descriptor, initial_value_str,
+    FLAG_INHERITED, GrammarId, PROP_BOX_SHADOW, PropertyId, SG_COLD_BASE, SG_COLD_INH_SUBARENA,
+    SG_HOT_INH_BITFIELD, SG_HOT_INH_I18N, SG_HOT_INH_SCALAR, SG_HOT_NON_INH_BITFIELD,
+    SG_HOT_NON_INH_SCALAR, descriptor, initial_value_str,
 };
 use crate::selector::{PSEUDO_ELEMENT_SLOTS, PseudoElement};
 use crate::values::serialize_computed_value_with_shadows;
@@ -17,7 +18,7 @@ use super::cold::{
 use super::gc::compact_live_impl;
 use super::handle::NodeStyleHandle;
 use super::hot::{HotInherited, HotNonInherited, hash_hot_inh, hash_hot_non_inh};
-use super::index::{BucketIndex, hash_u64_pair, hash_u32_slice};
+use super::index::{BucketIndex, hash_u32_slice, hash_u64_pair};
 use super::style_ref::{ComputedStyleRef, ShadowSlice};
 
 const DEFAULT_ROOT_FONT_PX: f32 = 16.0;
@@ -123,7 +124,9 @@ impl StyleArena {
         arena.hot_non_inherited.push(def_non_inh);
 
         let def_cold_inh = ColdInherited::default();
-        arena.cold_inh_index.push(hash_cold_inherited(&def_cold_inh), 0);
+        arena
+            .cold_inh_index
+            .push(hash_cold_inherited(&def_cold_inh), 0);
         arena.cold_inherited.push(def_cold_inh);
 
         arena.custom_env_index.push(hash_custom_pairs(&[]), 0);
@@ -143,18 +146,12 @@ impl StyleArena {
 
     #[inline]
     pub fn initial_non_inherited(&self) -> HotNonInherited {
-        self.hot_non_inherited
-            .first()
-            .copied()
-            .unwrap_or_default()
+        self.hot_non_inherited.first().copied().unwrap_or_default()
     }
 
     #[inline]
     pub fn initial_cold_inherited(&self) -> ColdInherited {
-        self.cold_inherited
-            .first()
-            .copied()
-            .unwrap_or_default()
+        self.cold_inherited.first().copied().unwrap_or_default()
     }
 
     #[inline]
@@ -198,10 +195,9 @@ impl StyleArena {
 
     fn intern_pseudo_pair(&mut self, inh_id: u32, non_inh_id: u32) -> u32 {
         let h = hash_u64_pair(u64::from(inh_id), u64::from(non_inh_id));
-        if let Some(hit) = self
-            .pseudo_index
-            .find(h, |idx| self.pseudo_pairs.get(idx as usize) == Some(&(inh_id, non_inh_id)))
-        {
+        if let Some(hit) = self.pseudo_index.find(h, |idx| {
+            self.pseudo_pairs.get(idx as usize) == Some(&(inh_id, non_inh_id))
+        }) {
             return hit;
         }
         let id = self.pseudo_pairs.len() as u32;
@@ -416,8 +412,14 @@ impl StyleArena {
                 if matches!(GrammarId::from_u8(desc.grammar_id), GrammarId::Keyword) {
                     ComputedValue::Keyword(0)
                 } else {
-                    parse_computed_value(desc, init_str, &CalcContext::default(), Rgba8::BLACK, &mut |_| 0)
-                        .unwrap_or(ComputedValue::NoneVal)
+                    parse_computed_value(
+                        desc,
+                        init_str,
+                        &CalcContext::default(),
+                        Rgba8::BLACK,
+                        &mut |_| 0,
+                    )
+                    .unwrap_or(ComputedValue::NoneVal)
                 }
             }
         }
@@ -449,7 +451,12 @@ impl StyleArena {
         let Some(group) = desc.storage_group.checked_sub(SG_COLD_BASE) else {
             return ShadowSlice::Empty;
         };
-        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group as usize, desc.bit_offset) {
+        match self.read_cold_value(
+            rec.cold_active_mask,
+            rec.cold_pool_offset,
+            group as usize,
+            desc.bit_offset,
+        ) {
             Some(ComputedValue::Shadow(layer)) => ShadowSlice::Single(layer),
             Some(ComputedValue::ShadowList(id)) => {
                 let s = self.get_shadow_list(id);
@@ -468,7 +475,12 @@ impl StyleArena {
         let rec = self.hot_non_inherited.get(non_inh_id as usize)?;
         let desc = descriptor(PROP_BOX_SHADOW)?;
         let group = desc.storage_group.checked_sub(SG_COLD_BASE)? as usize;
-        match self.read_cold_value(rec.cold_active_mask, rec.cold_pool_offset, group, desc.bit_offset)? {
+        match self.read_cold_value(
+            rec.cold_active_mask,
+            rec.cold_pool_offset,
+            group,
+            desc.bit_offset,
+        )? {
             ComputedValue::Shadow(layer) => Some(layer),
             ComputedValue::ShadowList(id) => self.get_shadow_list(id).first().copied(),
             ComputedValue::InternedText(tid) => {
@@ -498,5 +510,55 @@ impl StyleArena {
         self.length_pct_index.shrink_to_fit();
         self.cold_pool_index.shrink_to_fit();
         self.rule_node_index.shrink_to_fit();
+    }
+
+    /// Returns a named breakdown of heap bytes allocated across every storage and index field.
+    pub fn memory_breakdown(&self) -> MemoryBreakdown {
+        let cold_records_bytes: usize = self.cold_records.iter().map(vec_bytes).sum();
+        let pseudo_nodes_bytes: usize = self.pseudo_nodes.iter().map(vec_bytes).sum();
+        let cold_indexes_bytes: usize = self.cold_indexes.iter().map(BucketIndex::heap_bytes).sum();
+
+        MemoryBreakdown {
+            entries: vec![
+                ("handles", vec_bytes(&self.handles)),
+                ("hot_inherited", vec_bytes(&self.hot_inherited)),
+                ("hot_non_inherited", vec_bytes(&self.hot_non_inherited)),
+                ("cold_inherited", vec_bytes(&self.cold_inherited)),
+                ("cold_pool", vec_bytes(&self.cold_pool)),
+                ("cold_items", vec_bytes(&self.cold_items)),
+                ("cold_records", cold_records_bytes),
+                ("custom_vars", vec_bytes(&self.custom_vars)),
+                ("custom_envs", vec_bytes(&self.custom_envs)),
+                ("strings", vec_bytes(&self.strings)),
+                ("string_spans", vec_bytes(&self.string_spans)),
+                ("font_family_items", vec_bytes(&self.font_family_items)),
+                ("font_family_spans", vec_bytes(&self.font_family_spans)),
+                ("shadow_layers", vec_bytes(&self.shadow_layers)),
+                ("shadow_spans", vec_bytes(&self.shadow_spans)),
+                ("length_pcts", vec_bytes(&self.length_pcts)),
+                ("pseudo_pairs", vec_bytes(&self.pseudo_pairs)),
+                ("pseudo_nodes", pseudo_nodes_bytes),
+                ("pseudo_state_hi", vec_bytes(&self.pseudo_state_hi)),
+                ("rule_nodes", vec_bytes(&self.rule_nodes)),
+                ("string_index", self.string_index.heap_bytes()),
+                ("inh_index", self.inh_index.heap_bytes()),
+                ("non_inh_index", self.non_inh_index.heap_bytes()),
+                ("cold_inh_index", self.cold_inh_index.heap_bytes()),
+                ("font_family_index", self.font_family_index.heap_bytes()),
+                ("custom_env_index", self.custom_env_index.heap_bytes()),
+                ("pseudo_index", self.pseudo_index.heap_bytes()),
+                ("shadow_index", self.shadow_index.heap_bytes()),
+                ("length_pct_index", self.length_pct_index.heap_bytes()),
+                ("cold_pool_entries", vec_bytes(&self.cold_pool_entries)),
+                ("cold_pool_index", self.cold_pool_index.heap_bytes()),
+                ("cold_indexes", cold_indexes_bytes),
+                ("rule_node_index", self.rule_node_index.heap_bytes()),
+            ],
+        }
+    }
+
+    /// Returns the total heap bytes allocated by this [`StyleArena`].
+    pub fn heap_bytes(&self) -> usize {
+        self.memory_breakdown().total()
     }
 }

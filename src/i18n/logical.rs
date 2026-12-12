@@ -1,6 +1,7 @@
 use crate::registry::{
-    LOGICAL_GROUP_BY_PROP, LOGICAL_SLOT_BY_PROP, LOGICAL_TO_PHYSICAL, PROP_CAPTION_SIDE, PROP_CLEAR,
-    PROP_FLOAT, PROP_RESIZE, PROP_TEXT_ALIGN, PropertyId, descriptor, find_keyword, keyword_str,
+    LOGICAL_GROUP_BY_PROP, LOGICAL_SLOT_BY_PROP, LOGICAL_TO_PHYSICAL, PROP_CAPTION_SIDE,
+    PROP_CLEAR, PROP_FLOAT, PROP_RESIZE, PROP_TEXT_ALIGN, PropertyId, descriptor, find_keyword,
+    keyword_str,
 };
 
 const NO_LOGICAL_SLOT: u8 = 0xFF;
@@ -106,8 +107,16 @@ pub fn resolve_logical_keyword(
         }
     } else if pid == PROP_RESIZE {
         match kw {
-            "inline" => Some(if key.is_vertical() { "vertical" } else { "horizontal" }),
-            "block" => Some(if key.is_vertical() { "horizontal" } else { "vertical" }),
+            "inline" => Some(if key.is_vertical() {
+                "vertical"
+            } else {
+                "horizontal"
+            }),
+            "block" => Some(if key.is_vertical() {
+                "horizontal"
+            } else {
+                "vertical"
+            }),
             _ => None,
         }
     } else if pid == PROP_CAPTION_SIDE {
@@ -144,8 +153,12 @@ pub fn resolve_text_align_match_parent(parent_ta_kw: u16, parent_rtl: bool, is_r
         return parent_ta_kw;
     };
     match parent_kw {
-        "start" => find_keyword(desc, if parent_rtl { "right" } else { "left" }).unwrap_or(parent_ta_kw),
-        "end" => find_keyword(desc, if parent_rtl { "left" } else { "right" }).unwrap_or(parent_ta_kw),
+        "start" => {
+            find_keyword(desc, if parent_rtl { "right" } else { "left" }).unwrap_or(parent_ta_kw)
+        }
+        "end" => {
+            find_keyword(desc, if parent_rtl { "left" } else { "right" }).unwrap_or(parent_ta_kw)
+        }
         _ => parent_ta_kw,
     }
 }

@@ -200,7 +200,10 @@ fn parse_single_selector(
                                 hit_depth_limit,
                             );
                         }
-                    } else if is_double || name.eq_ignore_ascii_case("before") || name.eq_ignore_ascii_case("after") {
+                    } else if is_double
+                        || name.eq_ignore_ascii_case("before")
+                        || name.eq_ignore_ascii_case("after")
+                    {
                         if ctx.depth > 0 || pseudo_element != PseudoElement::None {
                             valid = false;
                             staged_words.push(pack_op_header(OpTag::Unsupported, 0, 0));
@@ -293,7 +296,8 @@ fn parse_single_selector(
         let body_len = e - s;
         let total = (1 + body_len).min(u16::MAX as usize) as u16;
         pool.words.push(pack_compound_header(comb, total));
-        pool.words.extend_from_slice(&staged_words[s..s + total as usize - 1]);
+        pool.words
+            .extend_from_slice(&staged_words[s..s + total as usize - 1]);
     }
     let word_len = (pool.words.len() - word_start as usize).min(u16::MAX as usize) as u16;
 
@@ -401,6 +405,19 @@ fn compute_selector_meta(pool: &SelectorPool, sel: &Selector) -> (u32, u128, boo
                         structural = true;
                     }
                 }
+                SimpleOp::NthChildOf { list, .. } => {
+                    class_cnt += 1;
+                    structural = true;
+                    let max_spec = list
+                        .iter()
+                        .filter(|s| s.valid)
+                        .map(|s| s.specificity)
+                        .max()
+                        .unwrap_or(0);
+                    id_cnt += (max_spec >> 16) & 0xFF;
+                    class_cnt += (max_spec >> 8) & 0xFF;
+                    type_cnt += max_spec & 0xFF;
+                }
                 SimpleOp::HostFn(inner) => {
                     class_cnt += 1;
                     let max_spec = inner
@@ -426,7 +443,11 @@ fn compute_selector_meta(pool: &SelectorPool, sel: &Selector) -> (u32, u128, boo
         }
     }
 
-    (pack_specificity(id_cnt, class_cnt, type_cnt), bloom, structural)
+    (
+        pack_specificity(id_cnt, class_cnt, type_cnt),
+        bloom,
+        structural,
+    )
 }
 
 pub(super) fn scan_selector_ident(src: &str, bytes: &[u8], mut i: usize) -> usize {
@@ -479,7 +500,11 @@ fn find_matching(src: &str, bytes: &[u8], open_idx: usize, open: u8, close: u8) 
                 return Some(i);
             }
         }
-        i += if bytes[i] >= 0x80 { utf8_char_len(src, i) } else { 1 };
+        i += if bytes[i] >= 0x80 {
+            utf8_char_len(src, i)
+        } else {
+            1
+        };
     }
     None
 }

@@ -1,9 +1,9 @@
-#[path = "build_tables.rs"]
-mod build_tables;
-#[path = "build_shorthands.rs"]
-mod build_shorthands;
 #[path = "build_logical.rs"]
 mod build_logical;
+#[path = "build_shorthands.rs"]
+mod build_shorthands;
+#[path = "build_tables.rs"]
+mod build_tables;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -144,15 +144,15 @@ fn mph_hashes_ascii_lower(name: &str) -> (u64, u64) {
         let lb = b.to_ascii_lowercase();
         h1 ^= u64::from(lb);
         h1 = h1.wrapping_mul(0x0100_0000_01B3);
-        h2 = h2.wrapping_mul(0x517C_C1B7_2722_0A95) ^ u64::from(lb).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h2 = h2.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ u64::from(lb).wrapping_mul(0x94D0_49BB_1331_11EB);
     }
     (h1, h2)
 }
 
 #[inline]
 fn mph_slot(h1: u64, h2: u64, seed: u16) -> usize {
-    let mixed = h2
-        .wrapping_add(u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    let mixed = h2.wrapping_add(u64::from(seed).wrapping_mul(0x9E37_79B9_7F4A_7C15))
         ^ (h1.rotate_left(u32::from(seed & 31)));
     let final_h = mixed.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((final_h ^ (final_h >> 30)) as usize) & (MPH_SLOTS - 1)
@@ -178,8 +178,16 @@ fn main() {
     println!("cargo:rerun-if-changed=build_logical.rs");
 
     let props: Vec<PropSpec> = build_properties();
-    assert!(props.len() >= 450, "Expected >= 450 longhands, got {}", props.len());
-    assert!(props.len() <= 512, "Expected <= 512 longhands for 512-bit masks, got {}", props.len());
+    assert!(
+        props.len() >= 450,
+        "Expected >= 450 longhands, got {}",
+        props.len()
+    );
+    assert!(
+        props.len() <= 512,
+        "Expected <= 512 longhands for 512-bit masks, got {}",
+        props.len()
+    );
 
     let mut name_to_id: BTreeMap<&str, u16> = BTreeMap::new();
     for (idx, p) in props.iter().enumerate() {
@@ -191,10 +199,18 @@ fn main() {
     }
 
     let shorthands = build_shorthands();
-    assert!(shorthands.len() >= 80, "Expected >= 80 shorthands, got {}", shorthands.len());
+    assert!(
+        shorthands.len() >= 80,
+        "Expected >= 80 shorthands, got {}",
+        shorthands.len()
+    );
     let mut sh_to_id: BTreeMap<&str, u16> = BTreeMap::new();
     for (idx, sh) in shorthands.iter().enumerate() {
-        assert!(!name_to_id.contains_key(sh.name), "Shorthand overlaps longhand: {}", sh.name);
+        assert!(
+            !name_to_id.contains_key(sh.name),
+            "Shorthand overlaps longhand: {}",
+            sh.name
+        );
         assert!(
             sh_to_id.insert(sh.name, idx as u16).is_none(),
             "Duplicate shorthand: {}",
@@ -211,11 +227,18 @@ fn main() {
     }
 
     let aliases = build_vendor_aliases();
-    assert!(aliases.len() >= 150, "Expected >= 150 vendor aliases, got {}", aliases.len());
+    assert!(
+        aliases.len() >= 150,
+        "Expected >= 150 vendor aliases, got {}",
+        aliases.len()
+    );
     let mut alias_seen: BTreeSet<&str> = BTreeSet::new();
     for &(alias, canonical) in &aliases {
         assert!(alias_seen.insert(alias), "Duplicate vendor alias: {alias}");
-        assert!(!name_to_id.contains_key(alias) && !sh_to_id.contains_key(alias), "Alias overlaps canonical: {alias}");
+        assert!(
+            !name_to_id.contains_key(alias) && !sh_to_id.contains_key(alias),
+            "Alias overlaps canonical: {alias}"
+        );
         assert!(
             name_to_id.contains_key(canonical) || sh_to_id.contains_key(canonical),
             "Vendor alias `{alias}` references unknown canonical `{canonical}`"
@@ -237,7 +260,10 @@ fn main() {
     let cold_inh_map: BTreeMap<&str, u16> = {
         let mut m = BTreeMap::new();
         for (slot, &name) in COLD_INH_PROPS.iter().enumerate() {
-            assert!(name_to_id.contains_key(name), "Missing cold inh prop `{name}`");
+            assert!(
+                name_to_id.contains_key(name),
+                "Missing cold inh prop `{name}`"
+            );
             m.insert(name, slot as u16);
         }
         m
@@ -339,49 +365,56 @@ fn main() {
         }
 
         let pid_u16 = idx as u16;
-        let (storage_group, bit_width, bit_offset) = if let Some(&(bw, bo)) = i18n_shift_map.get(p.name) {
-            flags |= FLAG_I18N_PACK;
-            hot_inh_i18n_props.push(pid_u16);
-            (SG_HOT_INH_I18N, bw, bo)
-        } else if let Some(&cold_slot) = cold_inh_map.get(p.name) {
-            flags |= FLAG_COLD_INH;
-            cold_inh_slot_pids[cold_slot as usize] = pid_u16;
-            (SG_COLD_INH_SUBARENA, 0u8, cold_slot)
-        } else if p.cold_group < 16 {
-            let g = p.cold_group as usize;
-            let local_slot = cold_group_counts[g];
-            cold_group_counts[g] += 1;
-            cold_group_slot_pids[g].push(pid_u16);
-            if p.inherited {
-                cold_group_inh_slots[g].push((local_slot, pid_u16));
-            }
-            (SG_COLD_BASE + p.cold_group, 0u8, local_slot)
-        } else if p.hot_scalar {
-            if p.inherited {
-                let s = inh_scalar_cursor;
-                inh_scalar_cursor += 1;
-                hot_inh_scalar_pids.push(pid_u16);
-                (SG_HOT_INH_SCALAR, s, 0u16)
+        let (storage_group, bit_width, bit_offset) =
+            if let Some(&(bw, bo)) = i18n_shift_map.get(p.name) {
+                flags |= FLAG_I18N_PACK;
+                hot_inh_i18n_props.push(pid_u16);
+                (SG_HOT_INH_I18N, bw, bo)
+            } else if let Some(&cold_slot) = cold_inh_map.get(p.name) {
+                flags |= FLAG_COLD_INH;
+                cold_inh_slot_pids[cold_slot as usize] = pid_u16;
+                (SG_COLD_INH_SUBARENA, 0u8, cold_slot)
+            } else if p.cold_group < 16 {
+                let g = p.cold_group as usize;
+                let local_slot = cold_group_counts[g];
+                cold_group_counts[g] += 1;
+                cold_group_slot_pids[g].push(pid_u16);
+                if p.inherited {
+                    cold_group_inh_slots[g].push((local_slot, pid_u16));
+                }
+                (SG_COLD_BASE + p.cold_group, 0u8, local_slot)
+            } else if p.hot_scalar {
+                if p.inherited {
+                    let s = inh_scalar_cursor;
+                    inh_scalar_cursor += 1;
+                    hot_inh_scalar_pids.push(pid_u16);
+                    (SG_HOT_INH_SCALAR, s, 0u16)
+                } else {
+                    let s = non_inh_scalar_cursor;
+                    non_inh_scalar_cursor += 1;
+                    hot_non_inh_scalar_pids.push(pid_u16);
+                    (SG_HOT_NON_INH_SCALAR, s, 0u16)
+                }
             } else {
-                let s = non_inh_scalar_cursor;
-                non_inh_scalar_cursor += 1;
-                hot_non_inh_scalar_pids.push(pid_u16);
-                (SG_HOT_NON_INH_SCALAR, s, 0u16)
-            }
-        } else {
-            let width = bits_needed(p.keywords.len());
-            if p.inherited {
-                let off = inh_bit_cursor;
-                inh_bit_cursor += u16::from(width);
-                assert!(inh_bit_cursor <= 512, "HotInherited bitfield exceeded 512 bits");
-                (SG_HOT_INH_BITFIELD, width, off)
-            } else {
-                let off = non_inh_bit_cursor;
-                non_inh_bit_cursor += u16::from(width);
-                assert!(non_inh_bit_cursor <= 512, "HotNonInherited bitfield exceeded 512 bits");
-                (SG_HOT_NON_INH_BITFIELD, width, off)
-            }
-        };
+                let width = bits_needed(p.keywords.len());
+                if p.inherited {
+                    let off = inh_bit_cursor;
+                    inh_bit_cursor += u16::from(width);
+                    assert!(
+                        inh_bit_cursor <= 512,
+                        "HotInherited bitfield exceeded 512 bits"
+                    );
+                    (SG_HOT_INH_BITFIELD, width, off)
+                } else {
+                    let off = non_inh_bit_cursor;
+                    non_inh_bit_cursor += u16::from(width);
+                    assert!(
+                        non_inh_bit_cursor <= 512,
+                        "HotNonInherited bitfield exceeded 512 bits"
+                    );
+                    (SG_HOT_NON_INH_BITFIELD, width, off)
+                }
+            };
 
         descs.push(EmitDesc {
             grammar_id: p.grammar as u8,
@@ -486,7 +519,11 @@ fn main() {
     }
     for (idx, a) in alias_descs.iter().enumerate() {
         let (h1, h2) = mph_hashes_ascii_lower(sorted_aliases[idx].0);
-        let sh_bit = if a.is_shorthand != 0 { MPH_KIND_SHORTHAND } else { 0 };
+        let sh_bit = if a.is_shorthand != 0 {
+            MPH_KIND_SHORTHAND
+        } else {
+            0
+        };
         mph_entries.push(MphEntry {
             name_off: a.name_off,
             name_len: a.name_len,
@@ -539,13 +576,34 @@ fn main() {
     // Generate Rust code
     let mut code = String::with_capacity(72 * 1024);
     let _ = writeln!(code, "pub const LONGHAND_COUNT: usize = {};", descs.len());
-    let _ = writeln!(code, "pub const SHORTHAND_COUNT: usize = {};", sh_descs.len());
-    let _ = writeln!(code, "pub const VENDOR_ALIAS_COUNT: usize = {};", alias_descs.len());
-    let _ = writeln!(code, "pub const HOT_INH_SCALAR_COUNT: usize = {inh_scalar_cursor};");
-    let _ = writeln!(code, "pub const HOT_NON_INH_SCALAR_COUNT: usize = {non_inh_scalar_cursor};");
+    let _ = writeln!(
+        code,
+        "pub const SHORTHAND_COUNT: usize = {};",
+        sh_descs.len()
+    );
+    let _ = writeln!(
+        code,
+        "pub const VENDOR_ALIAS_COUNT: usize = {};",
+        alias_descs.len()
+    );
+    let _ = writeln!(
+        code,
+        "pub const HOT_INH_SCALAR_COUNT: usize = {inh_scalar_cursor};"
+    );
+    let _ = writeln!(
+        code,
+        "pub const HOT_NON_INH_SCALAR_COUNT: usize = {non_inh_scalar_cursor};"
+    );
     let _ = writeln!(code, "pub const HOT_INH_KW_WORDS: usize = {inh_kw_words};");
-    let _ = writeln!(code, "pub const HOT_NON_INH_KW_WORDS: usize = {non_inh_kw_words};");
-    let _ = writeln!(code, "pub const COLD_INH_PROP_COUNT: usize = {};", COLD_INH_PROPS.len());
+    let _ = writeln!(
+        code,
+        "pub const HOT_NON_INH_KW_WORDS: usize = {non_inh_kw_words};"
+    );
+    let _ = writeln!(
+        code,
+        "pub const COLD_INH_PROP_COUNT: usize = {};",
+        COLD_INH_PROPS.len()
+    );
 
     let _ = writeln!(code, "pub mod i18n_bits {{");
     for (&name, &(bw, bo)) in &i18n_shift_map {
@@ -555,8 +613,16 @@ fn main() {
     }
     let _ = writeln!(code, "}}");
 
-    let _ = writeln!(code, "pub static NAME_BLOB: &[u8] = {};", format_byte_slice(&name_pool.bytes));
-    let _ = writeln!(code, "pub static KEYWORD_BLOB: &[u8] = {};", format_byte_slice(&kw_pool.bytes));
+    let _ = writeln!(
+        code,
+        "pub static NAME_BLOB: &[u8] = {};",
+        format_byte_slice(&name_pool.bytes)
+    );
+    let _ = writeln!(
+        code,
+        "pub static KEYWORD_BLOB: &[u8] = {};",
+        format_byte_slice(&kw_pool.bytes)
+    );
 
     let _ = writeln!(code, "pub static KEYWORD_ENTRIES: &[(u16, u16)] = &[");
     for &(off, len) in &kw_entries {
@@ -598,18 +664,32 @@ fn main() {
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static DESCRIPTORS: [PropertyDescriptor; LONGHAND_COUNT] = [");
+    let _ = writeln!(
+        code,
+        "pub static DESCRIPTORS: [PropertyDescriptor; LONGHAND_COUNT] = ["
+    );
     for d in &descs {
         let _ = writeln!(
             code,
             "    PropertyDescriptor {{ grammar_id: {}, flags: {}, storage_group: {}, bit_width: {}, bit_offset: {}, initial_idx: {}, keyword_slice_start: {}, keyword_slice_len: {}, name_offset: {}, name_len: {} }},",
-            d.grammar_id, d.flags, d.storage_group, d.bit_width, d.bit_offset,
-            d.initial_idx, d.kw_start, d.kw_len, d.name_off, d.name_len
+            d.grammar_id,
+            d.flags,
+            d.storage_group,
+            d.bit_width,
+            d.bit_offset,
+            d.initial_idx,
+            d.kw_start,
+            d.kw_len,
+            d.name_off,
+            d.name_len
         );
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static LONGHAND_SORTED: [u16; LONGHAND_COUNT] = [");
+    let _ = writeln!(
+        code,
+        "pub static LONGHAND_SORTED: [u16; LONGHAND_COUNT] = ["
+    );
     for chunk in longhand_sorted.chunks(16) {
         code.push_str("    ");
         for &id in chunk {
@@ -629,7 +709,10 @@ fn main() {
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static SHORTHANDS: [ShorthandDescriptor; SHORTHAND_COUNT] = [");
+    let _ = writeln!(
+        code,
+        "pub static SHORTHANDS: [ShorthandDescriptor; SHORTHAND_COUNT] = ["
+    );
     for s in &sh_descs {
         let _ = writeln!(
             code,
@@ -639,7 +722,10 @@ fn main() {
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static SHORTHAND_SORTED: [u16; SHORTHAND_COUNT] = [");
+    let _ = writeln!(
+        code,
+        "pub static SHORTHAND_SORTED: [u16; SHORTHAND_COUNT] = ["
+    );
     for chunk in sh_sorted.chunks(16) {
         code.push_str("    ");
         for &id in chunk {
@@ -649,7 +735,10 @@ fn main() {
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static VENDOR_ALIASES: [VendorAliasDescriptor; VENDOR_ALIAS_COUNT] = [");
+    let _ = writeln!(
+        code,
+        "pub static VENDOR_ALIASES: [VendorAliasDescriptor; VENDOR_ALIAS_COUNT] = ["
+    );
     for a in &alias_descs {
         let _ = writeln!(
             code,
@@ -679,7 +768,10 @@ fn main() {
     }
     let _ = writeln!(code, "];");
 
-    let _ = writeln!(code, "pub static MPH_NAME_SPANS: [(u16, u16); {MPH_SLOTS}] = [");
+    let _ = writeln!(
+        code,
+        "pub static MPH_NAME_SPANS: [(u16, u16); {MPH_SLOTS}] = ["
+    );
     for chunk in mph_name_spans.chunks(8) {
         code.push_str("    ");
         for &(off, len) in chunk {
@@ -694,8 +786,14 @@ fn main() {
     let _ = writeln!(code, "    use super::PropertyId;");
     for (idx, p) in props.iter().enumerate() {
         let ident = prop_const_ident(p.name);
-        assert!(prop_ident_seen.insert(ident.clone()), "Duplicate constant ident {ident}");
-        let _ = writeln!(code, "    pub const {ident}: PropertyId = PropertyId({idx});");
+        assert!(
+            prop_ident_seen.insert(ident.clone()),
+            "Duplicate constant ident {ident}"
+        );
+        let _ = writeln!(
+            code,
+            "    pub const {ident}: PropertyId = PropertyId({idx});"
+        );
     }
     let _ = writeln!(code, "}}");
 
@@ -719,26 +817,47 @@ fn main() {
             }
         }
     }
-    let _ = writeln!(code, "pub static HOT_INH_KW_WORD_PROPS: [&[u16]; HOT_INH_KW_WORDS] = [");
+    let _ = writeln!(
+        code,
+        "pub static HOT_INH_KW_WORD_PROPS: [&[u16]; HOT_INH_KW_WORDS] = ["
+    );
     for list in &hot_inh_kw_word_props {
         let _ = writeln!(code, "    &{list:?},");
     }
     let _ = writeln!(code, "];");
-    let _ = writeln!(code, "pub static HOT_NON_INH_KW_WORD_PROPS: [&[u16]; HOT_NON_INH_KW_WORDS] = [");
+    let _ = writeln!(
+        code,
+        "pub static HOT_NON_INH_KW_WORD_PROPS: [&[u16]; HOT_NON_INH_KW_WORDS] = ["
+    );
     for list in &hot_non_inh_kw_word_props {
         let _ = writeln!(code, "    &{list:?},");
     }
     let _ = writeln!(code, "];");
-    let _ = writeln!(code, "pub static HOT_INH_I18N_PROPS: &[u16] = &{hot_inh_i18n_props:?};");
-    let _ = writeln!(code, "pub static HOT_INH_SCALAR_PIDS: [u16; HOT_INH_SCALAR_COUNT] = {hot_inh_scalar_pids:?};");
-    let _ = writeln!(code, "pub static HOT_NON_INH_SCALAR_PIDS: [u16; HOT_NON_INH_SCALAR_COUNT] = {hot_non_inh_scalar_pids:?};");
-    let _ = writeln!(code, "pub static COLD_INH_SLOT_PIDS: [u16; COLD_INH_PROP_COUNT] = {cold_inh_slot_pids:?};");
+    let _ = writeln!(
+        code,
+        "pub static HOT_INH_I18N_PROPS: &[u16] = &{hot_inh_i18n_props:?};"
+    );
+    let _ = writeln!(
+        code,
+        "pub static HOT_INH_SCALAR_PIDS: [u16; HOT_INH_SCALAR_COUNT] = {hot_inh_scalar_pids:?};"
+    );
+    let _ = writeln!(
+        code,
+        "pub static HOT_NON_INH_SCALAR_PIDS: [u16; HOT_NON_INH_SCALAR_COUNT] = {hot_non_inh_scalar_pids:?};"
+    );
+    let _ = writeln!(
+        code,
+        "pub static COLD_INH_SLOT_PIDS: [u16; COLD_INH_PROP_COUNT] = {cold_inh_slot_pids:?};"
+    );
     let _ = writeln!(code, "pub static COLD_GROUP_SLOT_PIDS: [&[u16]; 16] = [");
     for list in &cold_group_slot_pids {
         let _ = writeln!(code, "    &{list:?},");
     }
     let _ = writeln!(code, "];");
-    let _ = writeln!(code, "pub static COLD_GROUP_INH_SLOTS: [&[(u16, u16)]; 16] = [");
+    let _ = writeln!(
+        code,
+        "pub static COLD_GROUP_INH_SLOTS: [&[(u16, u16)]; 16] = ["
+    );
     for list in &cold_group_inh_slots {
         let _ = writeln!(code, "    &{list:?},");
     }

@@ -11,7 +11,9 @@ use crate::tokenizer::{ascii_lower_buf, utf8_char_len};
 use crate::values::{ComputedValue, split_number_unit, split_top_level_comma};
 
 use super::apply_values::{extract_font_size, extract_line_height_px};
-use super::container_index::{CONTAINER_BITSET_WORDS, CONTAINER_INDEX_LIMIT, ContainerIntervalIndex};
+use super::container_index::{
+    CONTAINER_BITSET_WORDS, CONTAINER_INDEX_LIMIT, ContainerIntervalIndex,
+};
 
 const ASPECT_EPSILON: f32 = 1e-3;
 const EQ_LEN_EPSILON: f32 = 0.5;
@@ -189,10 +191,18 @@ fn eval_atom_expr(raw: &str, ctx: &ContainerCtx) -> TriBool {
     let dims = resolve_physical_and_logical_dims(ctx);
     let mut sbuf = [0u8; 16];
     match ascii_lower_buf(s, &mut sbuf).unwrap_or("") {
-        "width" => dims.width.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
-        "height" => dims.height.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
-        "inline-size" => dims.inline.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
-        "block-size" => dims.block.map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
+        "width" => dims
+            .width
+            .map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
+        "height" => dims
+            .height
+            .map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
+        "inline-size" => dims
+            .inline
+            .map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
+        "block-size" => dims
+            .block
+            .map_or(TriBool::Unknown, |v| bool_to_tri(v > 0.0)),
         _ => TriBool::Unknown,
     }
 }
@@ -391,7 +401,8 @@ pub(crate) fn is_container_type_active(arena: &StyleArena, inh_id: u32, non_inh_
     let Some(desc) = descriptor(PROP_CONTAINER_TYPE) else {
         return false;
     };
-    let ComputedValue::Keyword(kw) = arena.get_computed_for_pair(inh_id, non_inh_id, PROP_CONTAINER_TYPE)
+    let ComputedValue::Keyword(kw) =
+        arena.get_computed_for_pair(inh_id, non_inh_id, PROP_CONTAINER_TYPE)
     else {
         return false;
     };
@@ -461,27 +472,28 @@ pub(crate) fn resolve_element_container_state_into<'a, E: ElementView<'a>>(
         if is_container_type_active(arena, inh_id, non_inh_id) {
             let sz = a.container_size();
             let is_vert = ancestor_writing_mode_is_vertical(arena, inh_id);
-            let (anc_fs, anc_metrics) = if let Some(inh_rec) = arena.hot_inherited.get(inh_id as usize) {
-                let fs = extract_font_size(inh_rec);
-                let mut m = if (fs - root_font_px).abs() > 1e-4 && root_font_px > 0.0 {
-                    let scale = fs / root_font_px;
-                    FontMetrics {
-                        x_height_px: root_metrics.x_height_px * scale,
-                        ch_advance_px: root_metrics.ch_advance_px * scale,
-                        cap_height_px: root_metrics.cap_height_px * scale,
-                        ic_advance_px: root_metrics.ic_advance_px * scale,
-                        line_height_px: root_metrics.line_height_px * scale,
+            let (anc_fs, anc_metrics) =
+                if let Some(inh_rec) = arena.hot_inherited.get(inh_id as usize) {
+                    let fs = extract_font_size(inh_rec);
+                    let mut m = if (fs - root_font_px).abs() > 1e-4 && root_font_px > 0.0 {
+                        let scale = fs / root_font_px;
+                        FontMetrics {
+                            x_height_px: root_metrics.x_height_px * scale,
+                            ch_advance_px: root_metrics.ch_advance_px * scale,
+                            cap_height_px: root_metrics.cap_height_px * scale,
+                            ic_advance_px: root_metrics.ic_advance_px * scale,
+                            line_height_px: root_metrics.line_height_px * scale,
+                        }
+                    } else {
+                        root_metrics
+                    };
+                    if let Some(lh) = extract_line_height_px(arena, inh_rec, fs) {
+                        m.line_height_px = lh;
                     }
+                    (fs, m)
                 } else {
-                    root_metrics
+                    (root_font_px, root_metrics)
                 };
-                if let Some(lh) = extract_line_height_px(arena, inh_rec, fs) {
-                    m.line_height_px = lh;
-                }
-                (fs, m)
-            } else {
-                (root_font_px, root_metrics)
-            };
             let ctx = ContainerCtx {
                 size: sz,
                 is_vertical: is_vert,

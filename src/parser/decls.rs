@@ -252,22 +252,22 @@ pub(crate) fn parse_inline_declarations(
             p += 1;
             continue;
         }
-        let decl_str =
-            if let Some((is_nested, end_idx)) = scan_decl_or_nested(&cleaned, bytes, p, end) {
-                if is_nested {
-                    let n_end =
-                        find_matching_brace(&cleaned, bytes, end_idx + 1, end).unwrap_or(end);
-                    p = (n_end + 1).min(end);
-                    continue;
-                }
-                let s = cleaned.get(p..end_idx).unwrap_or("");
-                p = (end_idx + 1).min(end);
-                s
-            } else {
-                let s = cleaned.get(p..end).unwrap_or("");
-                p = end;
-                s
-            };
+        let decl_str = if let Some((is_nested, end_idx)) =
+            scan_decl_or_nested(&cleaned, bytes, p, end)
+        {
+            if is_nested {
+                let n_end = find_matching_brace(&cleaned, bytes, end_idx + 1, end).unwrap_or(end);
+                p = (n_end + 1).min(end);
+                continue;
+            }
+            let s = cleaned.get(p..end_idx).unwrap_or("");
+            p = (end_idx + 1).min(end);
+            s
+        } else {
+            let s = cleaned.get(p..end).unwrap_or("");
+            p = end;
+            s
+        };
         if decl_str.trim().is_empty() {
             continue;
         }

@@ -51,11 +51,9 @@ pub(crate) fn resolve_pending_shorthand(
     from_inline: bool,
     used_cq_runtime: &mut bool,
 ) -> PendingEvalResult {
-    if let Some(hit) = scratch
-        .pending_cache
-        .iter()
-        .find(|e| e.from_inline == from_inline && e.pending_idx == pending_idx && e.important == decl_imp)
-    {
+    if let Some(hit) = scratch.pending_cache.iter().find(|e| {
+        e.from_inline == from_inline && e.pending_idx == pending_idx && e.important == decl_imp
+    }) {
         if hit.used_cq {
             *used_cq_runtime = true;
         }
@@ -160,7 +158,9 @@ pub(crate) fn find_pending_longhand_instr(
     pid_raw: PropertyId,
 ) -> Option<(ValueTag, u16, [u32; 2], usize)> {
     let start = word_start as usize;
-    let end = start.saturating_add(word_len as usize).min(pool.words.len());
+    let end = start
+        .saturating_add(word_len as usize)
+        .min(pool.words.len());
     let mut cursor = start;
     let mut found = None;
     while cursor < end {

@@ -34,4 +34,7 @@ pub enum CssError {
         /// Inclusive maximum capacity limit.
         limit: u32,
     },
+    /// Unsupported vendor-prefixed pseudo-element selector ignored non-fatally.
+    #[error("unsupported vendor pseudo-element selector ignored: `{0}`")]
+    UnsupportedSelector(String),
 }

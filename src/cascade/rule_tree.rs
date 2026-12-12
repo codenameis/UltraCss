@@ -1,5 +1,5 @@
-use crate::arena::{RuleTreeNode, StyleArena};
 use crate::arena::mod_arena::hash_rule_node_key;
+use crate::arena::{RuleTreeNode, StyleArena};
 use crate::error::CssError;
 use crate::parser::Stylesheet;
 
@@ -26,12 +26,11 @@ pub(crate) fn intern_rule_path(
             cur = hit;
             continue;
         }
-        let id = u32::try_from(arena.rule_nodes.len()).map_err(|_| {
-            CssError::ArenaCapacityExceeded {
+        let id =
+            u32::try_from(arena.rule_nodes.len()).map_err(|_| CssError::ArenaCapacityExceeded {
                 arena: "rule_nodes",
                 limit: crate::arena::RULE_NODE_UNSHARED - 1,
-            }
-        })?;
+            })?;
         if id >= crate::arena::RULE_NODE_UNSHARED {
             return Err(CssError::ArenaCapacityExceeded {
                 arena: "rule_nodes",
@@ -62,9 +61,7 @@ pub(crate) fn reconstruct_rules_from_node(
     out.clear();
     let max_hops = arena.rule_nodes.len();
     let mut guard = 0usize;
-    while rule_node_id != 0
-        && rule_node_id != crate::arena::RULE_NODE_UNSHARED
-        && guard < max_hops
+    while rule_node_id != 0 && rule_node_id != crate::arena::RULE_NODE_UNSHARED && guard < max_hops
     {
         let Some(&node) = arena.rule_nodes.get(rule_node_id as usize) else {
             break;

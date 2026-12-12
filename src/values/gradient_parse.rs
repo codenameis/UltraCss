@@ -3,7 +3,8 @@ use crate::color::{ColorEvalContext, parse_css_color_with_ctx};
 use crate::tokenizer::ascii_lower_buf;
 
 use super::complex_parse::{
-    ColorStop, CssLengthPct, GradientSpec, parse_angle_strict_deg, parse_len_pct, parse_pct_only,
+    ColorStop, CssLengthPct, GradientColorSpace, GradientHueMethod, GradientInterpolation,
+    GradientSpec, ParsedGradient, parse_angle_strict_deg, parse_len_pct, parse_pct_only,
 };
 use super::grammar_parse::{fn_name_and_inner, split_top_level_comma, split_top_level_ws};
 use super::shorthand_visual::parse_bg_position_layer;
@@ -16,6 +17,16 @@ pub fn parse_gradient(
     ctx: &CalcContext,
     color_ctx: ColorEvalContext,
 ) -> Option<GradientSpec> {
+    parse_gradient_with_interpolation(raw, ctx, color_ctx).map(|parsed| parsed.spec)
+}
+
+/// Parses a single CSS gradient expression into [`ParsedGradient`], retaining any CSS Color 4
+/// interpolation color space and hue method without breaking [`GradientSpec`] callers.
+pub fn parse_gradient_with_interpolation(
+    raw: &str,
+    ctx: &CalcContext,
+    color_ctx: ColorEvalContext,
+) -> Option<ParsedGradient> {
     let (fname, inner) = fn_name_and_inner(raw.trim())?;
     let args = split_top_level_comma(inner);
     if args.is_empty() || args.iter().any(|a| a.is_empty()) {
@@ -26,16 +37,20 @@ pub fn parse_gradient(
     let repeating = low.starts_with("repeating-");
     match low {
         "linear-gradient" | "repeating-linear-gradient" => {
-            let (angle_deg, stop_start) = if let Some(deg) = parse_linear_prelude(args[0], ctx)? {
-                (deg, 1usize)
-            } else {
-                (180.0, 0usize)
-            };
+            let (angle_deg, interpolation, stop_start) =
+                if let Some((deg, interp)) = parse_linear_prelude(args[0], ctx)? {
+                    (deg, interp, 1usize)
+                } else {
+                    (180.0, None, 0usize)
+                };
             let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, false)?;
-            Some(GradientSpec::Linear {
-                angle_deg,
-                repeating,
-                stops,
+            Some(ParsedGradient {
+                spec: GradientSpec::Linear {
+                    angle_deg,
+                    repeating,
+                    stops,
+                },
+                interpolation,
             })
         }
         "radial-gradient" | "repeating-radial-gradient" => {
@@ -43,18 +58,21 @@ pub fn parse_gradient(
             let first_is_color = first_toks
                 .first()
                 .is_some_and(|t| parse_css_color_with_ctx(t, color_ctx).is_some());
-            let (shape_or_size, position, stop_start) = if first_is_color {
-                ("ellipse".to_owned(), "center".to_owned(), 0usize)
+            let (shape_or_size, position, interpolation, stop_start) = if first_is_color {
+                ("ellipse".to_owned(), "center".to_owned(), None, 0usize)
             } else {
-                let (sh, pos) = parse_radial_prelude(args[0], ctx)?;
-                (sh, pos, 1usize)
+                let (sh, pos, interp) = parse_radial_prelude(args[0], ctx)?;
+                (sh, pos, interp, 1usize)
             };
             let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, false)?;
-            Some(GradientSpec::Radial {
-                repeating,
-                shape_or_size,
-                position,
-                stops,
+            Some(ParsedGradient {
+                spec: GradientSpec::Radial {
+                    repeating,
+                    shape_or_size,
+                    position,
+                    stops,
+                },
+                interpolation,
             })
         }
         "conic-gradient" | "repeating-conic-gradient" => {
@@ -62,104 +80,135 @@ pub fn parse_gradient(
             let first_is_color = first_toks
                 .first()
                 .is_some_and(|t| parse_css_color_with_ctx(t, color_ctx).is_some());
-            let (from_angle_deg, position, stop_start) = if first_is_color {
-                (0.0, "center".to_owned(), 0usize)
+            let (from_angle_deg, position, interpolation, stop_start) = if first_is_color {
+                (0.0, "center".to_owned(), None, 0usize)
             } else {
-                let (ang, pos) = parse_conic_prelude(args[0], ctx)?;
-                (ang, pos, 1usize)
+                let (ang, pos, interp) = parse_conic_prelude(args[0], ctx)?;
+                (ang, pos, interp, 1usize)
             };
             let stops = parse_color_stops(&args[stop_start..], ctx, color_ctx, true)?;
-            Some(GradientSpec::Conic {
-                from_angle_deg,
-                position,
-                repeating,
-                stops,
+            Some(ParsedGradient {
+                spec: GradientSpec::Conic {
+                    from_angle_deg,
+                    position,
+                    repeating,
+                    stops,
+                },
+                interpolation,
             })
         }
         _ => None,
     }
 }
 
-fn parse_interpolation_method(tokens: &[&str]) -> Option<usize> {
+fn parse_interpolation_method(tokens: &[&str]) -> Option<(usize, GradientInterpolation)> {
     if !tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("in")) {
         return None;
     }
     let space = *tokens.get(1)?;
     let mut sbuf = [0u8; 16];
     let low = ascii_lower_buf(space, &mut sbuf)?;
-    let is_rect = matches!(
-        low,
-        "srgb"
-            | "srgb-linear"
-            | "display-p3"
-            | "a98-rgb"
-            | "prophoto-rgb"
-            | "rec2020"
-            | "lab"
-            | "oklab"
-            | "xyz"
-            | "xyz-d50"
-            | "xyz-d65"
-    );
-    if is_rect {
-        return Some(2);
+    let rect_space = match low {
+        "srgb" => Some(GradientColorSpace::Srgb),
+        "srgb-linear" => Some(GradientColorSpace::SrgbLinear),
+        "display-p3" => Some(GradientColorSpace::DisplayP3),
+        "a98-rgb" => Some(GradientColorSpace::A98Rgb),
+        "prophoto-rgb" => Some(GradientColorSpace::ProphotoRgb),
+        "rec2020" => Some(GradientColorSpace::Rec2020),
+        "lab" => Some(GradientColorSpace::Lab),
+        "oklab" => Some(GradientColorSpace::Oklab),
+        "xyz" => Some(GradientColorSpace::Xyz),
+        "xyz-d50" => Some(GradientColorSpace::XyzD50),
+        "xyz-d65" => Some(GradientColorSpace::XyzD65),
+        _ => None,
+    };
+    if let Some(color_space) = rect_space {
+        return Some((
+            2,
+            GradientInterpolation {
+                color_space,
+                hue_method: None,
+            },
+        ));
     }
-    let is_polar = matches!(low, "hsl" | "hwb" | "lch" | "oklch");
-    if !is_polar {
-        return None;
-    }
-    if let Some(&hue_method) = tokens.get(2)
+    let color_space = match low {
+        "hsl" => GradientColorSpace::Hsl,
+        "hwb" => GradientColorSpace::Hwb,
+        "lch" => GradientColorSpace::Lch,
+        "oklch" => GradientColorSpace::Oklch,
+        _ => return None,
+    };
+    if let Some(&hue_method_tok) = tokens.get(2)
         && let Some(&hue_kw) = tokens.get(3)
         && hue_kw.eq_ignore_ascii_case("hue")
     {
         let mut hbuf = [0u8; 16];
-        if matches!(
-            ascii_lower_buf(hue_method, &mut hbuf).unwrap_or(""),
-            "shorter" | "longer" | "increasing" | "decreasing"
-        ) {
-            return Some(4);
-        }
-        return None;
+        let hue_method = match ascii_lower_buf(hue_method_tok, &mut hbuf).unwrap_or("") {
+            "shorter" => GradientHueMethod::Shorter,
+            "longer" => GradientHueMethod::Longer,
+            "increasing" => GradientHueMethod::Increasing,
+            "decreasing" => GradientHueMethod::Decreasing,
+            _ => return None,
+        };
+        return Some((
+            4,
+            GradientInterpolation {
+                color_space,
+                hue_method: Some(hue_method),
+            },
+        ));
     }
-    Some(2)
+    Some((
+        2,
+        GradientInterpolation {
+            color_space,
+            hue_method: None,
+        },
+    ))
 }
 
-fn strip_interpolation_method<'a>(tokens: &[&'a str]) -> Option<(Vec<&'a str>, bool)> {
+fn strip_interpolation_method<'a>(
+    tokens: &[&'a str],
+) -> Option<(Vec<&'a str>, Option<GradientInterpolation>)> {
     let positions: Vec<usize> = tokens
         .iter()
         .enumerate()
         .filter_map(|(i, t)| t.eq_ignore_ascii_case("in").then_some(i))
         .collect();
     match positions.as_slice() {
-        [] => Some((tokens.to_vec(), false)),
+        [] => Some((tokens.to_vec(), None)),
         &[idx] => {
-            let consumed = parse_interpolation_method(&tokens[idx..])?;
+            let (consumed, interp) = parse_interpolation_method(&tokens[idx..])?;
             if idx != 0 && idx + consumed != tokens.len() {
                 return None;
             }
             let mut rem = Vec::with_capacity(tokens.len() - consumed);
             rem.extend_from_slice(&tokens[..idx]);
             rem.extend_from_slice(&tokens[idx + consumed..]);
-            Some((rem, true))
+            Some((rem, Some(interp)))
         }
         _ => None,
     }
 }
 
-fn parse_linear_prelude(first_arg: &str, ctx: &CalcContext) -> Option<Option<f32>> {
+fn parse_linear_prelude(
+    first_arg: &str,
+    ctx: &CalcContext,
+) -> Option<Option<(f32, Option<GradientInterpolation>)>> {
     let parts = split_top_level_ws(first_arg);
-    let (rem, saw_in) = strip_interpolation_method(&parts)?;
+    let (rem, interp) = strip_interpolation_method(&parts)?;
+    let saw_in = interp.is_some();
     if rem.is_empty() {
-        return Some(saw_in.then_some(180.0));
+        return Some(saw_in.then_some((180.0, interp)));
     }
     if rem.len() == 1 {
         if let Some(deg) = parse_angle_strict_deg(rem[0], ctx) {
-            return Some(Some(deg));
+            return Some(Some((deg, interp)));
         }
         return if saw_in { None } else { Some(None) };
     }
     if !rem[0].eq_ignore_ascii_case("to") {
-        return Some(None);
+        return if saw_in { None } else { Some(None) };
     }
     let mut horiz = 0i8;
     let mut vert = 0i8;
@@ -184,7 +233,7 @@ fn parse_linear_prelude(first_arg: &str, ctx: &CalcContext) -> Option<Option<f32
         (-1, -1) => 315.0,
         _ => return None,
     };
-    Some(Some(deg))
+    Some(Some((deg, interp)))
 }
 
 fn is_non_neg_len_pct(lp: CssLengthPct) -> bool {
@@ -194,9 +243,13 @@ fn is_non_neg_len_pct(lp: CssLengthPct) -> bool {
     }
 }
 
-fn parse_radial_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(String, String)> {
+fn parse_radial_prelude(
+    first_arg: &str,
+    ctx: &CalcContext,
+) -> Option<(String, String, Option<GradientInterpolation>)> {
     let parts = split_top_level_ws(first_arg);
-    let (rem, saw_in) = strip_interpolation_method(&parts)?;
+    let (rem, interp) = strip_interpolation_method(&parts)?;
+    let saw_in = interp.is_some();
     let at_positions: Vec<usize> = rem
         .iter()
         .enumerate()
@@ -219,7 +272,7 @@ fn parse_radial_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(String, S
     };
 
     if shape_slice.is_empty() {
-        return Some(("ellipse".to_owned(), pos));
+        return Some(("ellipse".to_owned(), pos, interp));
     }
 
     let mut shape: Option<&str> = None;
@@ -272,12 +325,16 @@ fn parse_radial_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(String, S
         }
     }
 
-    Some((shape_slice.join(" "), pos))
+    Some((shape_slice.join(" "), pos, interp))
 }
 
-fn parse_conic_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(f32, String)> {
+fn parse_conic_prelude(
+    first_arg: &str,
+    ctx: &CalcContext,
+) -> Option<(f32, String, Option<GradientInterpolation>)> {
     let parts = split_top_level_ws(first_arg);
-    let (rem, saw_in) = strip_interpolation_method(&parts)?;
+    let (rem, interp) = strip_interpolation_method(&parts)?;
+    let saw_in = interp.is_some();
     let mut i = 0usize;
     let mut from_deg = 0.0f32;
     let mut saw_kw = saw_in;
@@ -299,7 +356,7 @@ fn parse_conic_prelude(first_arg: &str, ctx: &CalcContext) -> Option<(f32, Strin
     } else {
         "center".to_owned()
     };
-    saw_kw.then_some((from_deg, pos))
+    saw_kw.then_some((from_deg, pos, interp))
 }
 
 fn parse_color_stops(

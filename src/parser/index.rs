@@ -2,6 +2,7 @@ use super::decls::finalize_rule_decls_winner_first;
 use super::{CssRule, HEADER_NONE_IDX, RULE_FLAG_HAS_CUSTOM_PROPS, RuleFastHeader, Stylesheet};
 use crate::bytecode::DeclBlock;
 use crate::error::CssError;
+use crate::mem_report::vec_bytes;
 use crate::selector::{
     CascadeOrigin, PSEUDO_ELEMENT_SLOTS, PseudoElement, Selector, SelectorPool, SimpleOp,
     is_host_local_atom, pack_cascade_key_with_origin,
@@ -35,11 +36,12 @@ impl CsrIndex {
         self.values.is_empty()
     }
 
-    pub(crate) fn append_and_finalize(
-        &mut self,
-        pairs: &mut Vec<(u32, u32)>,
-        atom_count: usize,
-    ) {
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.offsets).saturating_add(vec_bytes(&self.values))
+    }
+
+    pub(crate) fn append_and_finalize(&mut self, pairs: &mut Vec<(u32, u32)>, atom_count: usize) {
         if pairs.is_empty() {
             return;
         }
@@ -209,7 +211,10 @@ pub(super) fn index_rule_into_group(
 
     let mut branched = false;
     for p in rightmost.iter_parts() {
-        if let SimpleOp::Is(inner) | SimpleOp::Where(inner) = p {
+        if let SimpleOp::Is(inner)
+        | SimpleOp::Where(inner)
+        | SimpleOp::NthChildOf { list: inner, .. } = p
+        {
             let mut branch_keys = Vec::new();
             let mut all_keyed = !inner.is_empty();
             for sub in inner {
@@ -265,7 +270,8 @@ pub(super) fn collect_attr_atoms(sel: &Selector, pool: &SelectorPool, out: &mut 
                 | SimpleOp::Where(v)
                 | SimpleOp::Not(v)
                 | SimpleOp::Has(v)
-                | SimpleOp::HostFn(v) => {
+                | SimpleOp::HostFn(v)
+                | SimpleOp::NthChildOf { list: v, .. } => {
                     for inner in v {
                         collect_attr_atoms(inner, pool, out);
                     }
@@ -291,6 +297,15 @@ impl PseudoRuleIndex {
             && self.by_class.is_empty()
             && self.by_tag.is_empty()
             && self.universal.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.by_id
+            .heap_bytes()
+            .saturating_add(self.by_class.heap_bytes())
+            .saturating_add(self.by_tag.heap_bytes())
+            .saturating_add(vec_bytes(&self.universal))
     }
 }
 

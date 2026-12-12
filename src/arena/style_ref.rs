@@ -40,7 +40,10 @@ impl<'a> ShadowSlice<'a> {
 
     #[inline]
     pub fn iter(self) -> ShadowSliceIter<'a> {
-        ShadowSliceIter { inner: self, idx: 0 }
+        ShadowSliceIter {
+            inner: self,
+            idx: 0,
+        }
     }
 
     pub fn to_vec(self) -> Vec<ShadowLayer> {
@@ -88,7 +91,11 @@ pub struct FontFamilyIter<'a> {
 
 impl<'a> FontFamilyIter<'a> {
     pub(crate) fn new(arena: &'a StyleArena, str_ids: &'a [u32]) -> Self {
-        Self { arena, str_ids, pos: 0 }
+        Self {
+            arena,
+            str_ids,
+            pos: 0,
+        }
     }
 }
 
@@ -191,7 +198,8 @@ impl<'a> ComputedStyleRef<'a> {
             ComputedValue::Color(CssColor::CurrentColor) => self.color(),
             ComputedValue::Keyword(idx) => {
                 if let Some(desc) = descriptor(PROP_BACKGROUND_COLOR)
-                    && keyword_str(desc, idx).is_some_and(|kw| kw.eq_ignore_ascii_case("currentcolor"))
+                    && keyword_str(desc, idx)
+                        .is_some_and(|kw| kw.eq_ignore_ascii_case("currentcolor"))
                 {
                     self.color()
                 } else {

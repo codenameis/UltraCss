@@ -29,7 +29,10 @@ pub(super) const fn allows_percentage(g: GrammarId) -> bool {
 pub(super) const fn forbids_negative(g: GrammarId) -> bool {
     matches!(
         g,
-        GrammarId::CornerRadius | GrammarId::LineHeight | GrammarId::LineWidth | GrammarId::FontSize
+        GrammarId::CornerRadius
+            | GrammarId::LineHeight
+            | GrammarId::LineWidth
+            | GrammarId::FontSize
     )
 }
 
@@ -95,9 +98,7 @@ pub fn compile_declaration(
     let res = match resolved {
         ResolvedProperty::Custom => return Ok(0),
         ResolvedProperty::Longhand(pid) => compile_longhand(pid, val, important, pool),
-        ResolvedProperty::Shorthand(sid) => {
-            shorthand::compile_shorthand(sid, val, important, pool)
-        }
+        ResolvedProperty::Shorthand(sid) => shorthand::compile_shorthand(sid, val, important, pool),
     };
     if let Err(err) = res {
         pool.rollback(cp);
@@ -154,7 +155,9 @@ pub(crate) fn parse_font_family_list(raw: &str) -> Vec<String> {
             continue;
         }
         let bytes = trimmed.as_bytes();
-        if bytes.len() >= 2 && (bytes[0] == b'"' || bytes[0] == b'\'') && bytes[0] == bytes[bytes.len() - 1]
+        if bytes.len() >= 2
+            && (bytes[0] == b'"' || bytes[0] == b'\'')
+            && bytes[0] == bytes[bytes.len() - 1]
         {
             let unquoted = trimmed.get(1..bytes.len() - 1).unwrap_or("");
             if !unquoted.is_empty() {
@@ -169,19 +172,9 @@ pub(crate) fn parse_font_family_list(raw: &str) -> Vec<String> {
         if parts.len() == 1 {
             let mut fbuf = [0u8; 16];
             let normalized = match ascii_lower_buf(parts[0], &mut fbuf).unwrap_or("") {
-                s @ ("serif"
-                | "sans-serif"
-                | "monospace"
-                | "cursive"
-                | "fantasy"
-                | "system-ui"
-                | "ui-serif"
-                | "ui-sans-serif"
-                | "ui-monospace"
-                | "ui-rounded"
-                | "emoji"
-                | "math"
-                | "fangsong") => s.to_owned(),
+                s @ ("serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui"
+                | "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji"
+                | "math" | "fangsong") => s.to_owned(),
                 _ => parts[0].to_owned(),
             };
             out.push(normalized);
@@ -331,7 +324,11 @@ fn encode_literal_to_pool(
                     return Ok(());
                 }
                 if let Some(cv) = eval_length_math(v, &cctx) {
-                    if !is_valid_length_calc_for_grammar(grammar, cv, cv.pct != 0.0 || cv.is_pct_only) {
+                    if !is_valid_length_calc_for_grammar(
+                        grammar,
+                        cv,
+                        cv.pct != 0.0 || cv.is_pct_only,
+                    ) {
                         return Err(CssError::InvalidValue {
                             property: property_name(pid).to_owned(),
                             value: v.to_owned(),
@@ -341,7 +338,9 @@ fn encode_literal_to_pool(
                     return Ok(());
                 }
             }
-            if matches!(grammar, GrammarId::CornerRadius) && grammar_parse::is_valid_corner_radius(v) {
+            if matches!(grammar, GrammarId::CornerRadius)
+                && grammar_parse::is_valid_corner_radius(v)
+            {
                 pool.push_text_ref(pid, important, ValueTag::RawSlice, v);
                 return Ok(());
             }

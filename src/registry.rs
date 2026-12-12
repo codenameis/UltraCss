@@ -74,6 +74,7 @@ pub enum GrammarId {
     ColorPair = 46,
     FontVariantNumeric = 47,
     Translate = 48,
+    TextBoxEdge = 49,
 }
 
 impl GrammarId {
@@ -130,6 +131,7 @@ impl GrammarId {
             46 => Self::ColorPair,
             47 => Self::FontVariantNumeric,
             48 => Self::Translate,
+            49 => Self::TextBoxEdge,
             _ => Self::Paint,
         }
     }
@@ -189,6 +191,7 @@ pub const SH_WHITE_SPACE: u8 = 17;
 pub const SH_TEXT_DECORATION: u8 = 18;
 pub const SH_BG_POSITION: u8 = 19;
 pub const SH_FONT_VARIANT: u8 = 20;
+pub const SH_TEXT_BOX: u8 = 21;
 
 /// Static shorthand descriptor (8 bytes in `.rodata`).
 #[repr(C)]
@@ -229,16 +232,16 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/generated_tables.rs"));
 }
 
+pub use generated::props::*;
 pub use generated::{
     COLD_GROUP_INH_SLOTS, COLD_GROUP_SLOT_PIDS, COLD_INH_PROP_COUNT, COLD_INH_SLOT_PIDS,
     COMPOSITE_DAMAGE_MASK, DESCRIPTORS, HOT_INH_I18N_PROPS, HOT_INH_KW_WORD_PROPS,
     HOT_INH_KW_WORDS, HOT_INH_SCALAR_COUNT, HOT_INH_SCALAR_PIDS, HOT_NON_INH_KW_WORD_PROPS,
     HOT_NON_INH_KW_WORDS, HOT_NON_INH_SCALAR_COUNT, HOT_NON_INH_SCALAR_PIDS, INHERITED_MASK,
     INITIAL_SPANS, LAYOUT_DAMAGE_MASK, LOGICAL_GROUP_BY_PROP, LOGICAL_PROP_COUNT,
-    LOGICAL_SLOT_BY_PROP, LOGICAL_TO_PHYSICAL, LONGHAND_COUNT, SHORTHANDS, SHORTHAND_COUNT,
-    VENDOR_ALIASES, VENDOR_ALIAS_COUNT, i18n_bits, props,
+    LOGICAL_SLOT_BY_PROP, LOGICAL_TO_PHYSICAL, LONGHAND_COUNT, SHORTHAND_COUNT, SHORTHANDS,
+    VENDOR_ALIAS_COUNT, VENDOR_ALIASES, i18n_bits, props,
 };
-pub use generated::props::*;
 
 #[inline(always)]
 fn blob_str(blob: &'static [u8], off: u16, len: u16) -> &'static str {
@@ -260,8 +263,7 @@ fn mph_probe(name: &str) -> Option<u16> {
     }
     let b_idx = (h1 as usize) & (generated::MPH_DISP.len() - 1);
     let seed = generated::MPH_DISP[b_idx];
-    let mixed = h2
-        .wrapping_add(u64::from(seed).wrapping_mul(MIX_GOLDEN_RATIO))
+    let mixed = h2.wrapping_add(u64::from(seed).wrapping_mul(MIX_GOLDEN_RATIO))
         ^ h1.rotate_left(u32::from(seed & 31));
     let final_h = mixed.wrapping_mul(MIX_FINAL);
     let slot = ((final_h ^ (final_h >> 30)) as usize) & (generated::MPH_TARGETS.len() - 1);

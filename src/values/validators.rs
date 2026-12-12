@@ -320,7 +320,7 @@ fn is_valid_track_token(tok: &str) -> bool {
     let mut tbuf = [0u8; 16];
     if matches!(
         ascii_lower_buf(tok, &mut tbuf).unwrap_or(""),
-        "auto" | "min-content" | "max-content" | "none" | "subgrid" | "masonry"
+        "auto" | "min-content" | "max-content" | "none"
     ) {
         return true;
     }
@@ -410,7 +410,8 @@ fn validate_number_list(v: &str) -> bool {
                         || p.eq_ignore_ascii_case("drop")
                         || p.parse::<f32>().is_ok_and(f32::is_finite)
                         || is_valid_len_or_pct_tok(p)
-                        || (contains_math_fn(p) && eval_pure_number_math(p, &CalcContext::default()).is_some())
+                        || (contains_math_fn(p)
+                            && eval_pure_number_math(p, &CalcContext::default()).is_some())
                 })
         })
 }
@@ -460,6 +461,7 @@ pub(crate) fn validate_extended_grammar(desc: &PropertyDescriptor, v: &str) -> b
         GrammarId::DecorationLine => validate_decoration_line(v),
         GrammarId::FontVariantNumeric => validate_font_variant_numeric(v),
         GrammarId::Translate => validate_translate(v),
+        GrammarId::TextBoxEdge => validate_text_box_edge(v),
         GrammarId::ColorPair => {
             let light_ctx = ColorEvalContext {
                 current_color: Some(Rgba8::BLACK),
@@ -478,7 +480,10 @@ pub(crate) fn validate_extended_grammar(desc: &PropertyDescriptor, v: &str) -> b
 
 pub(crate) fn validate_time_list(v: &str) -> bool {
     let items = split_top_level_comma(v);
-    !items.is_empty() && items.iter().all(|it| !it.is_empty() && parse_time_ms(it).is_some())
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|it| !it.is_empty() && parse_time_ms(it).is_some())
 }
 
 pub(crate) fn validate_keyword_list(desc: &PropertyDescriptor, v: &str) -> bool {
@@ -512,7 +517,8 @@ pub(crate) fn validate_number_or_kw_list(desc: &PropertyDescriptor, v: &str) -> 
                 && (find_keyword(desc, it).is_some()
                     || it.parse::<f32>().is_ok_and(|n| n.is_finite() && n >= 0.0)
                     || (contains_math_fn(it)
-                        && eval_pure_number_math(it, &CalcContext::default()).is_some_and(|n| n >= 0.0)))
+                        && eval_pure_number_math(it, &CalcContext::default())
+                            .is_some_and(|n| n >= 0.0)))
         })
 }
 
@@ -622,4 +628,38 @@ pub(crate) fn parse_color_pair_with_ctx(v: &str, ctx: ColorEvalContext) -> Optio
     let c0 = parse_css_color_with_ctx(parts[0], ctx)?.resolve(fallback);
     let c1 = parse_css_color_with_ctx(parts[1], ctx)?.resolve(fallback);
     Some((c0, c1))
+}
+
+#[inline]
+fn is_text_over_edge(tok: &str) -> bool {
+    let mut buf = [0u8; 20];
+    matches!(
+        ascii_lower_buf(tok, &mut buf).unwrap_or(""),
+        "text" | "cap" | "ex" | "ideographic" | "ideographic-ink"
+    )
+}
+
+#[inline]
+fn is_text_under_edge(tok: &str) -> bool {
+    let mut buf = [0u8; 20];
+    matches!(
+        ascii_lower_buf(tok, &mut buf).unwrap_or(""),
+        "text" | "alphabetic" | "ideographic" | "ideographic-ink"
+    )
+}
+
+pub(crate) fn canonical_text_box_edge(v: &str) -> Option<String> {
+    let parts = split_top_level_ws(v);
+    match parts.as_slice() {
+        [single] if single.eq_ignore_ascii_case("auto") => Some("auto".to_owned()),
+        [over] if is_text_over_edge(over) => Some(over.to_ascii_lowercase()),
+        [over, under] if is_text_over_edge(over) && is_text_under_edge(under) => {
+            Some(format!("{} {}", over.to_ascii_lowercase(), under.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_text_box_edge(v: &str) -> bool {
+    canonical_text_box_edge(v).is_some()
 }

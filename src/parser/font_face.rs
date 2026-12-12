@@ -54,6 +54,21 @@ pub(super) fn parse_font_face_body(
                 "unicode-range" => {
                     parse_unicode_range_list(val, &mut ff.unicode_ranges);
                 }
+                "ascent-override" => {
+                    if let Some(ov) = parse_metric_override(val) {
+                        ff.ascent_override = ov;
+                    }
+                }
+                "descent-override" => {
+                    if let Some(ov) = parse_metric_override(val) {
+                        ff.descent_override = ov;
+                    }
+                }
+                "line-gap-override" => {
+                    if let Some(ov) = parse_metric_override(val) {
+                        ff.line_gap_override = ov;
+                    }
+                }
                 _ => {}
             }
         }
@@ -68,10 +83,7 @@ pub(super) fn parse_font_face_body(
 fn parse_unicode_range_list(val: &str, out: &mut Vec<(u32, u32)>) {
     for raw_item in val.split(',') {
         let item = raw_item.trim();
-        let Some(hex_body) = item
-            .strip_prefix("U+")
-            .or_else(|| item.strip_prefix("u+"))
-        else {
+        let Some(hex_body) = item.strip_prefix("U+").or_else(|| item.strip_prefix("u+")) else {
             continue;
         };
         if let Some((lo_s, hi_s)) = hex_body.split_once('-') {
@@ -122,7 +134,9 @@ fn parse_single_weight(tok: &str) -> Option<f32> {
     } else if tok.eq_ignore_ascii_case("bold") {
         Some(BOLD_FONT_WEIGHT)
     } else {
-        tok.parse::<f32>().ok().filter(|w| w.is_finite() && *w >= 1.0 && *w <= 1000.0)
+        tok.parse::<f32>()
+            .ok()
+            .filter(|w| w.is_finite() && *w >= 1.0 && *w <= 1000.0)
     }
 }
 
@@ -140,7 +154,11 @@ fn parse_font_weight_range(val: &str) -> (f32, f32) {
 
 fn parse_single_stretch(tok: &str) -> Option<f32> {
     if let Some(pct) = tok.strip_suffix('%') {
-        return pct.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+        return pct
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
     }
     let mut sbuf = [0u8; 20];
     let val = match ascii_lower_buf(tok, &mut sbuf)? {
@@ -162,7 +180,9 @@ fn parse_font_stretch_range(val: &str) -> (f32, f32) {
     let parts: Vec<&str> = val.split_whitespace().collect();
     match parts.as_slice() {
         [a] => parse_single_stretch(a)
-            .map_or((NORMAL_FONT_STRETCH_PCT, NORMAL_FONT_STRETCH_PCT), |s| (s, s)),
+            .map_or((NORMAL_FONT_STRETCH_PCT, NORMAL_FONT_STRETCH_PCT), |s| {
+                (s, s)
+            }),
         [a, b] => match (parse_single_stretch(a), parse_single_stretch(b)) {
             (Some(s0), Some(s1)) => (s0.min(s1), s0.max(s1)),
             _ => (NORMAL_FONT_STRETCH_PCT, NORMAL_FONT_STRETCH_PCT),
@@ -253,6 +273,15 @@ fn parse_font_face_src_item(item: &str) -> Option<FontFaceSrc> {
             return None;
         }
     }
+}
+
+fn parse_metric_override(val: &str) -> Option<Option<f32>> {
+    let t = val.trim();
+    if t.eq_ignore_ascii_case("normal") {
+        return Some(None);
+    }
+    let num = t.strip_suffix('%')?.parse::<f32>().ok()?;
+    (num.is_finite() && num >= 0.0).then_some(Some(num))
 }
 
 fn decode_font_face_param_value(raw: &str, single_ident: bool) -> Option<String> {

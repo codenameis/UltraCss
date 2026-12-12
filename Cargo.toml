@@ -21,3 +21,5 @@ strip = "symbols"
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"
+
+[lints]

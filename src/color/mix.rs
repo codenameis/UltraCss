@@ -155,23 +155,38 @@ fn mix_premul_triplets(
 }
 
 /// Evaluates `color-mix(in <space> [<hue-method>], c1 [p1], c2 [p2])` with premultiplied alpha.
-pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) -> Option<CssColor> {
+pub(super) fn parse_color_mix(
+    inner: &str,
+    ctx: ColorEvalContext,
+    depth: usize,
+) -> Option<CssColor> {
     let args = split_top_level_commas(inner);
     if args.len() != 3 {
         return None;
     }
     let mut space_iter = args[0].split_whitespace();
-    if !space_iter.next().is_some_and(|kw| kw.eq_ignore_ascii_case("in")) {
+    if !space_iter
+        .next()
+        .is_some_and(|kw| kw.eq_ignore_ascii_case("in"))
+    {
         return None;
     }
     let space = parse_mix_space(space_iter.next()?)?;
     let hue_tok = space_iter.next();
-    if hue_tok.is_some() && !matches!(space, MixSpace::Oklch | MixSpace::Lch | MixSpace::Hsl | MixSpace::Hwb)
+    if hue_tok.is_some()
+        && !matches!(
+            space,
+            MixSpace::Oklch | MixSpace::Lch | MixSpace::Hsl | MixSpace::Hwb
+        )
     {
         return None;
     }
     let hue_method = parse_hue_method(hue_tok)?;
-    if hue_tok.is_some() && !space_iter.next().is_some_and(|kw| kw.eq_ignore_ascii_case("hue")) {
+    if hue_tok.is_some()
+        && !space_iter
+            .next()
+            .is_some_and(|kw| kw.eq_ignore_ascii_case("hue"))
+    {
         return None;
     }
     if space_iter.next().is_some() {
@@ -209,8 +224,16 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) 
     let norm = alpha_mult / out_a;
     let out_a_u8 = clamp_u8(out_a * U8_MAX_F32);
 
-    let lin1 = [srgb_comp_to_linear(r1), srgb_comp_to_linear(g1), srgb_comp_to_linear(b1)];
-    let lin2 = [srgb_comp_to_linear(r2), srgb_comp_to_linear(g2), srgb_comp_to_linear(b2)];
+    let lin1 = [
+        srgb_comp_to_linear(r1),
+        srgb_comp_to_linear(g1),
+        srgb_comp_to_linear(b1),
+    ];
+    let lin2 = [
+        srgb_comp_to_linear(r2),
+        srgb_comp_to_linear(g2),
+        srgb_comp_to_linear(b2),
+    ];
 
     let mix_lin = match space {
         MixSpace::Srgb => {
@@ -296,7 +319,15 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) 
             xyz_d65_to_linear_srgb(m[0], m[1], m[2])
         }
         MixSpace::Oklab => {
-            let m = mix_premul_triplets(rgba8_to_oklab(col1), rgba8_to_oklab(col2), a1, a2, w1, w2, norm);
+            let m = mix_premul_triplets(
+                rgba8_to_oklab(col1),
+                rgba8_to_oklab(col2),
+                a1,
+                a2,
+                w1,
+                w2,
+                norm,
+            );
             oklab_to_linear_srgb(m[0], m[1], m[2])
         }
         MixSpace::Oklch => {
@@ -319,7 +350,8 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) 
             oklab_to_linear_srgb(l, c * h.cos(), c * h.sin())
         }
         MixSpace::Lab => {
-            let m = mix_premul_triplets(rgba8_to_lab(col1), rgba8_to_lab(col2), a1, a2, w1, w2, norm);
+            let m =
+                mix_premul_triplets(rgba8_to_lab(col1), rgba8_to_lab(col2), a1, a2, w1, w2, norm);
             lab_to_linear_srgb(m[0], m[1], m[2])
         }
         MixSpace::Lch => {
@@ -388,10 +420,7 @@ pub(super) fn parse_color_mix(inner: &str, ctx: ColorEvalContext, depth: usize) 
     };
 
     Some(CssColor::Rgba(linear_to_rgba8(
-        mix_lin[0],
-        mix_lin[1],
-        mix_lin[2],
-        out_a_u8,
+        mix_lin[0], mix_lin[1], mix_lin[2], out_a_u8,
     )))
 }
 

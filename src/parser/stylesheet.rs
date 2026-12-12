@@ -9,15 +9,16 @@ use super::index::{
     finalize_pseudo_buckets,
 };
 use super::layers::LayerTree;
-use super::nesting::resolve_nested_selector;
+use super::nesting::{qualify_scope_relative_parent, resolve_nested_selector};
 use super::{
     ContainerRule, CsrIndex, CssRule, CustomDecl, FontFaceRule, ImportRule, KeyframesRule,
-    MAX_PARSE_DEPTH, RegisteredProperty, RuleFastHeader, ScopeRule,
+    MAX_PARSE_DEPTH, PropertySyntax, RegisteredProperty, RuleFastHeader, ScopeRule, SyntaxType,
 };
 use crate::bytecode::{DeclBlock, DeclarationPool, ValueTag};
 use crate::error::CssError;
 use crate::invalidation_map::InvalidationMap;
 use crate::media::{MediaActiveMask, MediaEnv, MediaQueryEntry, eval_media_query};
+use crate::mem_report::{MemoryBreakdown, string_bytes, vec_bytes};
 use crate::registry::{PropertyId, props};
 use crate::selector::{
     AtomTable, CascadeOrigin, PSEUDO_ELEMENT_SLOTS, PseudoElement, UNLAYERED_LAYER,
@@ -226,6 +227,177 @@ impl Stylesheet {
         self.rules.len()
     }
 
+    /// Returns a named breakdown of heap bytes allocated by this [`Stylesheet`].
+    pub fn memory_breakdown(&self) -> MemoryBreakdown {
+        let pool_words = vec_bytes(&self.pool.words);
+        let pool_text = vec_bytes(&self.pool.text);
+        let pool_other = self
+            .pool
+            .heap_bytes()
+            .saturating_sub(pool_words)
+            .saturating_sub(pool_text);
+
+        let pseudo_bytes: usize = self
+            .pseudo_buckets
+            .iter()
+            .map(PseudoRuleIndex::heap_bytes)
+            .sum();
+        let csr_indexes = self
+            .by_id
+            .heap_bytes()
+            .saturating_add(self.by_class.heap_bytes())
+            .saturating_add(self.by_tag.heap_bytes())
+            .saturating_add(pseudo_bytes)
+            .saturating_add(self.struct_by_id.heap_bytes())
+            .saturating_add(self.struct_by_class.heap_bytes())
+            .saturating_add(self.struct_by_tag.heap_bytes());
+
+        let other = self.other_heap_bytes().saturating_add(pool_other);
+
+        MemoryBreakdown {
+            entries: vec![
+                ("rules", vec_bytes(&self.rules)),
+                ("rule_headers", vec_bytes(&self.rule_headers)),
+                ("rule_normal_masks", vec_bytes(&self.rule_normal_masks)),
+                ("rule_imp_masks", vec_bytes(&self.rule_imp_masks)),
+                ("pool.words", pool_words),
+                ("pool.text", pool_text),
+                ("custom_decls", vec_bytes(&self.custom_decls)),
+                ("selector_pool", self.selector_pool.heap_bytes()),
+                ("atoms", self.atoms.heap_bytes()),
+                ("csr_indexes", csr_indexes),
+                ("other", other),
+            ],
+        }
+    }
+
+    /// Returns the total heap bytes allocated by this [`Stylesheet`].
+    pub fn heap_bytes(&self) -> usize {
+        self.memory_breakdown().total()
+    }
+
+    fn other_heap_bytes(&self) -> usize {
+        let media_inner: usize = self
+            .media_queries
+            .iter()
+            .map(|m| string_bytes(&m.query))
+            .sum();
+        let keyframes_inner: usize = self.keyframes.iter().map(string_bytes).sum();
+        let keyframe_rules_inner: usize = self
+            .keyframe_rules
+            .iter()
+            .map(|kr| {
+                let stops_inner: usize = kr.stops.iter().map(|s| string_bytes(&s.selector)).sum();
+                string_bytes(&kr.name)
+                    .saturating_add(vec_bytes(&kr.stops))
+                    .saturating_add(stops_inner)
+            })
+            .sum();
+        let font_faces_inner: usize = self
+            .font_faces
+            .iter()
+            .map(|ff| {
+                string_bytes(&ff.font_family)
+                    .saturating_add(string_bytes(&ff.src))
+                    .saturating_add(string_bytes(&ff.font_weight))
+                    .saturating_add(string_bytes(&ff.font_style))
+                    .saturating_add(string_bytes(&ff.font_display))
+                    .saturating_add(vec_bytes(&ff.unicode_ranges))
+            })
+            .sum();
+        let reg_props_inner: usize = self
+            .registered_properties
+            .iter()
+            .map(|rp| {
+                let syn_bytes = match &rp.syntax {
+                    PropertySyntax::Universal => 0,
+                    PropertySyntax::Components(c) => {
+                        let kw_bytes: usize = c
+                            .iter()
+                            .map(|comp| match &comp.kind {
+                                SyntaxType::Keyword(k) => string_bytes(k),
+                                _ => 0,
+                            })
+                            .sum();
+                        vec_bytes(c).saturating_add(kw_bytes)
+                    }
+                };
+                string_bytes(&rp.name)
+                    .saturating_add(rp.initial_value.as_ref().map_or(0, string_bytes))
+                    .saturating_add(syn_bytes)
+            })
+            .sum();
+        let imports_inner: usize = self
+            .imports
+            .iter()
+            .map(|imp| {
+                string_bytes(&imp.url)
+                    .saturating_add(imp.layer.as_ref().map_or(0, string_bytes))
+                    .saturating_add(imp.supports.as_ref().map_or(0, string_bytes))
+                    .saturating_add(imp.media.as_ref().map_or(0, string_bytes))
+            })
+            .sum();
+        let scope_inner: usize = self
+            .scope_rules
+            .iter()
+            .map(|sr| {
+                sr.start
+                    .as_ref()
+                    .map_or(0, vec_bytes)
+                    .saturating_add(sr.end.as_ref().map_or(0, vec_bytes))
+            })
+            .sum();
+        let container_inner: usize = self
+            .container_rules
+            .iter()
+            .map(|cr| {
+                cr.name
+                    .as_ref()
+                    .map_or(0, string_bytes)
+                    .saturating_add(string_bytes(&cr.query))
+            })
+            .sum();
+        let diag_inner: usize = self
+            .diagnostics
+            .iter()
+            .map(|err| match err {
+                CssError::UnknownProperty(s)
+                | CssError::VarCycle(s)
+                | CssError::UnsupportedSelector(s) => string_bytes(s),
+                CssError::InvalidValue { property, value } => {
+                    string_bytes(property).saturating_add(string_bytes(value))
+                }
+                CssError::Syntax { .. } | CssError::ArenaCapacityExceeded { .. } => 0,
+            })
+            .sum();
+
+        vec_bytes(&self.universal)
+            .saturating_add(vec_bytes(&self.struct_universal))
+            .saturating_add(vec_bytes(&self.rule_pseudo_mask_hi))
+            .saturating_add(vec_bytes(&self.rule_bloom_hi))
+            .saturating_add(vec_bytes(&self.media_queries))
+            .saturating_add(media_inner)
+            .saturating_add(vec_bytes(&self.keyframes))
+            .saturating_add(keyframes_inner)
+            .saturating_add(vec_bytes(&self.keyframe_rules))
+            .saturating_add(keyframe_rules_inner)
+            .saturating_add(vec_bytes(&self.font_faces))
+            .saturating_add(font_faces_inner)
+            .saturating_add(vec_bytes(&self.registered_properties))
+            .saturating_add(reg_props_inner)
+            .saturating_add(vec_bytes(&self.imports))
+            .saturating_add(imports_inner)
+            .saturating_add(vec_bytes(&self.scope_rules))
+            .saturating_add(scope_inner)
+            .saturating_add(vec_bytes(&self.scoped_rule_indices))
+            .saturating_add(vec_bytes(&self.container_rules))
+            .saturating_add(container_inner)
+            .saturating_add(vec_bytes(&self.rule_layer_nodes))
+            .saturating_add(vec_bytes(&self.attr_selector_atoms))
+            .saturating_add(vec_bytes(&self.diagnostics))
+            .saturating_add(diag_inner)
+    }
+
     #[inline]
     pub fn rule_container_idx(&self, rule_idx: usize) -> Option<u16> {
         self.rules.get(rule_idx).and_then(|r| r.container_idx)
@@ -294,6 +466,12 @@ impl Stylesheet {
     #[inline]
     pub fn keyframes(&self) -> &[KeyframesRule] {
         &self.keyframe_rules
+    }
+
+    /// Returns the stylesheet declaration bytecode pool (used to decode [`KeyframesRule`] stops).
+    #[inline]
+    pub fn declaration_pool(&self) -> &DeclarationPool {
+        &self.pool
     }
 
     #[inline]
@@ -409,7 +587,10 @@ impl Stylesheet {
         ];
         for (rule, &node_id) in self.rules.iter_mut().zip(self.rule_layer_nodes.iter()) {
             let pmap = &pmaps[rule.origin as usize];
-            let layer_order = pmap.get(node_id as usize).copied().unwrap_or(UNLAYERED_LAYER);
+            let layer_order = pmap
+                .get(node_id as usize)
+                .copied()
+                .unwrap_or(UNLAYERED_LAYER);
             rule.layer_order = layer_order;
             rule.cascade_normal_key = pack_cascade_key_with_origin(
                 false,
@@ -429,7 +610,12 @@ impl Stylesheet {
         if self.invalidation.descendant_lang {
             let _ = self.atoms.intern_lower("lang");
         }
-        if self.invalidation.descendant_dir {
+        if self.invalidation.descendant_dir
+            || self.invalidation.sibling_dir_next
+            || self.invalidation.sibling_dir_subseq
+            || self.invalidation.sibling_dir_prev_all
+            || (self.invalidation.has_pseudos & crate::selector::PseudoState::RTL) != 0
+        {
             let _ = self.atoms.intern_lower("dir");
         }
         let atom_count = self.atoms.len();
@@ -530,8 +716,7 @@ impl Stylesheet {
                     allow_import = false;
                     let prelude = src.get(pos..next_pos).unwrap_or("").trim();
                     let body_start = next_pos + 1;
-                    let body_end =
-                        find_matching_brace(src, bytes, body_start, end).unwrap_or(end);
+                    let body_end = find_matching_brace(src, bytes, body_start, end).unwrap_or(end);
                     self.parse_qualified_rule(
                         src,
                         bytes,
@@ -600,16 +785,27 @@ impl Stylesheet {
         }
         let effective_sel = if parent_selector.is_empty() {
             prelude.to_owned()
+        } else if scope_idx.is_some() {
+            let qualified_parent = qualify_scope_relative_parent(parent_selector);
+            resolve_nested_selector(&qualified_parent, prelude)
         } else {
             resolve_nested_selector(parent_selector, prelude)
         };
 
-        let selectors = if scope_idx.is_some() && parent_selector.is_empty() {
-            parse_relative_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool)
+        let selectors = if scope_idx.is_some() {
+            parse_relative_selector_list_into(
+                &effective_sel,
+                &mut self.atoms,
+                &mut self.selector_pool,
+            )
         } else {
             parse_selector_list_into(&effective_sel, &mut self.atoms, &mut self.selector_pool)
         };
         let has_valid_selector = selectors.iter().any(|s| s.valid);
+        if selectors.iter().any(|s| !s.valid) && contains_vendor_pseudo_element(&effective_sel) {
+            self.diagnostics
+                .push(CssError::UnsupportedSelector(effective_sel.clone()));
+        }
         let mut word_start = self.pool.words.len();
         let mut custom_start = self.custom_decls.len();
 
@@ -672,8 +868,8 @@ impl Stylesheet {
                         staging,
                     );
                     let n_start = end_idx + 1;
-                    let n_end = find_matching_brace(src, bytes, n_start, body_end)
-                        .unwrap_or(body_end);
+                    let n_end =
+                        find_matching_brace(src, bytes, n_start, body_end).unwrap_or(body_end);
                     let nested_prelude = src.get(p..end_idx).unwrap_or("").trim();
                     if has_valid_selector {
                         self.parse_qualified_rule(
@@ -756,4 +952,40 @@ impl Stylesheet {
             self.skipped_declarations += 1;
         }
     }
+}
+
+fn contains_vendor_pseudo_element(sel: &str) -> bool {
+    let bytes = sel.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            let rest = &bytes[i + 2..];
+            if [b"-webkit-".as_slice(), b"-moz-", b"-ms-", b"-o-"]
+                .iter()
+                .any(|p| rest.get(..p.len()).is_some_and(|w| w.eq_ignore_ascii_case(p)))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }

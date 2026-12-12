@@ -213,8 +213,7 @@ pub fn parse_timing_functions(raw: &str) -> Option<Vec<TimingFunction>> {
                             if ws.is_empty() || ws.len() > 3 {
                                 return None;
                             }
-                            let out_v: f32 =
-                                ws[0].parse().ok().filter(|n: &f32| n.is_finite())?;
+                            let out_v: f32 = ws[0].parse().ok().filter(|n: &f32| n.is_finite())?;
                             let pct_1 = match ws.get(1) {
                                 Some(p) => Some(parse_pct_only(p, &CalcContext::default())?),
                                 None => None,

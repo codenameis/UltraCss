@@ -20,19 +20,15 @@ pub use crate::media::{
 };
 pub use crate::selector::{CascadeOrigin, UNLAYERED_LAYER};
 pub use at_rules::eval_supports_condition;
-pub use font_face::parse_font_face_src;
 pub(crate) use decls::parse_inline_declarations;
+pub use font_face::parse_font_face_src;
 pub use index::CsrIndex;
 pub use property_rule::{
     PropertySyntax, RegisteredProperty, SyntaxComponent, SyntaxMultiplier, SyntaxType,
     parse_syntax_descriptor, validate_and_compute_registered_value,
 };
-pub(crate) use property_rule::{
-    needs_element_context_for_registered_value, parse_property_rule,
-};
-pub(crate) use scope_import::{
-    MAX_SCOPE_ANCESTOR_HOPS, parse_import_rule, parse_scope_rule,
-};
+pub(crate) use property_rule::{needs_element_context_for_registered_value, parse_property_rule};
+pub(crate) use scope_import::{MAX_SCOPE_ANCESTOR_HOPS, parse_import_rule, parse_scope_rule};
 pub use sheet_set::{SheetHandle, StyleSheetSet};
 pub use stylesheet::Stylesheet;
 
@@ -116,6 +112,27 @@ pub struct KeyframeStop {
     pub decls: DeclBlock,
 }
 
+impl KeyframeStop {
+    /// Parses comma-separated keyframe stop offsets (`from`, `to`, or `<pct>%`) into `[0.0, 1.0]`.
+    pub fn parsed_offsets(&self) -> Vec<f32> {
+        let mut out = Vec::new();
+        for raw in self.selector.split(',') {
+            let tok = raw.trim();
+            if tok.eq_ignore_ascii_case("from") {
+                out.push(0.0);
+            } else if tok.eq_ignore_ascii_case("to") {
+                out.push(1.0);
+            } else if let Some(num_str) = tok.strip_suffix('%')
+                && let Ok(pct) = num_str.parse::<f32>()
+                && pct.is_finite()
+            {
+                out.push((pct * 0.01).clamp(0.0, 1.0));
+            }
+        }
+        out
+    }
+}
+
 /// Structured `@keyframes` rule retaining parsed stops and declarations.
 #[derive(Clone, Debug)]
 pub struct KeyframesRule {
@@ -146,6 +163,12 @@ pub struct FontFaceRule {
     pub weight_range: (f32, f32),
     pub stretch_range: (f32, f32),
     pub style_oblique_deg: Option<(f32, f32)>,
+    /// Percentage multiplier from `ascent-override` (`None` means `normal`).
+    pub ascent_override: Option<f32>,
+    /// Percentage multiplier from `descent-override` (`None` means `normal`).
+    pub descent_override: Option<f32>,
+    /// Percentage multiplier from `line-gap-override` (`None` means `normal`).
+    pub line_gap_override: Option<f32>,
 }
 
 impl FontFaceRule {
@@ -167,6 +190,9 @@ impl Default for FontFaceRule {
             weight_range: (400.0, 400.0),
             stretch_range: (100.0, 100.0),
             style_oblique_deg: None,
+            ascent_override: None,
+            descent_override: None,
+            line_gap_override: None,
         }
     }
 }

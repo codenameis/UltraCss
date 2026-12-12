@@ -1,4 +1,5 @@
 use crate::hash_index::{BucketIndex, hash_bytes};
+use crate::mem_report::vec_bytes;
 
 /// High-bit tag identifying host-local DOM atoms absent from the frozen CSS `Stylesheet`.
 /// Host-local atoms never match any rule in a stylesheet while preserving exact tag identity
@@ -62,12 +63,10 @@ impl AtomTable {
         let slice = &raw[..len];
         let h = hash_bytes(slice);
         if let Some(hit) = self.index.find(h, |idx| {
-            self.spans
-                .get(idx as usize)
-                .is_some_and(|&(off, l)| {
-                    usize::from(l) == len
-                        && self.bytes.get(off as usize..off as usize + len) == Some(slice)
-                })
+            self.spans.get(idx as usize).is_some_and(|&(off, l)| {
+                usize::from(l) == len
+                    && self.bytes.get(off as usize..off as usize + len) == Some(slice)
+            })
         }) {
             return hit;
         }
@@ -103,7 +102,10 @@ impl AtomTable {
         self.index.find(h, |idx| {
             self.spans.get(idx as usize).is_some_and(|&(off, len)| {
                 usize::from(len) == raw.len()
-                    && self.bytes.get(off as usize..off as usize + usize::from(len)) == Some(raw)
+                    && self
+                        .bytes
+                        .get(off as usize..off as usize + usize::from(len))
+                        == Some(raw)
             })
         })
     }
@@ -120,5 +122,12 @@ impl AtomTable {
         let end = start.saturating_add(usize::from(len));
         let slice = self.bytes.get(start..end).unwrap_or(&[]);
         core::str::from_utf8(slice).unwrap_or("")
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.bytes)
+            .saturating_add(vec_bytes(&self.spans))
+            .saturating_add(self.index.heap_bytes())
     }
 }

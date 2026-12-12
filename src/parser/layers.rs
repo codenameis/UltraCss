@@ -125,7 +125,9 @@ fn is_valid_layer_ident(seg: &str) -> bool {
     if bytes.is_empty() || parse_css_wide_code(seg).is_some() {
         return false;
     }
-    if bytes[0].is_ascii_digit() || (bytes[0] == b'-' && bytes.get(1).is_some_and(u8::is_ascii_digit)) {
+    if bytes[0].is_ascii_digit()
+        || (bytes[0] == b'-' && bytes.get(1).is_some_and(u8::is_ascii_digit))
+    {
         return false;
     }
     bytes

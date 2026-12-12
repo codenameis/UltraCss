@@ -3,8 +3,8 @@ use crate::error::CssError;
 use crate::media::MediaActiveMask;
 use crate::parser::RegisteredProperty;
 use crate::selector::AtomTable;
-pub(crate) use crate::tokenizer::is_css_ident_byte;
 use crate::tokenizer::advance_escape;
+pub(crate) use crate::tokenizer::is_css_ident_byte;
 
 /// Maximum nested `var()` substitution depth before treating evaluation as cyclic.
 pub const MAX_VAR_DEPTH: usize = 32;
@@ -62,7 +62,9 @@ fn is_valid_custom_prop_name(name: &str) -> bool {
 #[inline]
 fn push_str_bounded(out: &mut String, s: &str) -> Result<(), CssError> {
     if out.len().saturating_add(s.len()) > MAX_VAR_OUTPUT_BYTES {
-        return Err(CssError::VarCycle("var() output size limit exceeded".to_owned()));
+        return Err(CssError::VarCycle(
+            "var() output size limit exceeded".to_owned(),
+        ));
     }
     out.push_str(s);
     Ok(())
@@ -71,7 +73,9 @@ fn push_str_bounded(out: &mut String, s: &str) -> Result<(), CssError> {
 #[inline]
 fn push_char_bounded(out: &mut String, ch: char) -> Result<(), CssError> {
     if out.len().saturating_add(ch.len_utf8()) > MAX_VAR_OUTPUT_BYTES {
-        return Err(CssError::VarCycle("var() output size limit exceeded".to_owned()));
+        return Err(CssError::VarCycle(
+            "var() output size limit exceeded".to_owned(),
+        ));
     }
     out.push(ch);
     Ok(())
@@ -179,7 +183,9 @@ fn resolve_var_step(
         {
             budget.substitutions += 1;
             if budget.substitutions > MAX_VAR_SUBSTITUTIONS {
-                return Err(CssError::VarCycle("var() substitution limit exceeded".to_owned()));
+                return Err(CssError::VarCycle(
+                    "var() substitution limit exceeded".to_owned(),
+                ));
             }
             let inner = expr.get(i + 4..end).unwrap_or("");
             let (raw_name, fallback) = split_var_args(inner);
@@ -189,6 +195,7 @@ fn resolve_var_step(
             }
 
             let mut need_fallback = true;
+            let mut recovered_cycle = false;
             if let Some((stack_id, val_str)) = lookup_custom_var(
                 var_name,
                 custom_pairs,
@@ -232,11 +239,15 @@ fn resolve_var_step(
                         if active_stack.contains(&root_id) {
                             return Ok(VarStep::CycleRoot(root_id));
                         }
+                        recovered_cycle = true;
                     }
                 }
             }
             if need_fallback {
                 if let Some(fb) = fallback {
+                    if recovered_cycle {
+                        budget.cycle_name = None;
+                    }
                     match resolve_var_step(
                         fb.trim(),
                         custom_pairs,

@@ -11,7 +11,10 @@ mod shorthand_visual;
 mod validators;
 
 use crate::bytecode::{DeclarationPool, RelLengthUnit, ValueTag};
-use crate::calc::{CalcContext, convert_length_unit, eval_length_math, eval_pure_number_math, resolve_rel_length_unit};
+use crate::calc::{
+    CalcContext, CalcValue, convert_length_unit, eval_length_math, eval_pure_number_math,
+    resolve_rel_length_unit,
+};
 use crate::color::{
     ColorEvalContext, CssColor, Rgba8, parse_css_color, parse_css_color_with_ctx,
     uses_deferred_color,
@@ -19,6 +22,7 @@ use crate::color::{
 use crate::registry::{GrammarId, PropertyDescriptor, find_keyword};
 use compile::{forbids_negative, is_valid_length_calc_for_grammar};
 
+pub use crate::tokenizer::split_top_level_ws;
 pub use compile::compile_declaration;
 pub(crate) use compile::{
     compile_longhand_subtoken, contains_var_call, is_valid_color_token, parse_css_wide_code,
@@ -28,28 +32,52 @@ pub use complex_grid_shape::{
     ContentItem, GridTrackItem, RepeatCount, StepPosition, TimingFunction, TrackSize,
     parse_content_list, parse_grid_track_list, parse_timing_functions,
 };
-pub use shape_parse::{BasicShape, parse_clip_path};
 pub use complex_parse::{
-    BgImageLayer, ColorStop, CssLengthPct, FilterOp, GradientSpec, TransformOp, parse_bg_images,
+    BgImageLayer, ColorStop, CssLengthPct, FilterOp, GradientColorSpace, GradientHueMethod,
+    GradientInterpolation, GradientSpec, ParsedGradient, TransformOp, parse_bg_images,
     parse_filter_list, parse_transform_list,
 };
-pub use gradient_parse::parse_gradient;
-pub use crate::tokenizer::split_top_level_ws;
+pub use gradient_parse::{parse_gradient, parse_gradient_with_interpolation};
 pub use grammar_parse::{
     ShadowLayer, parse_shadow_layer, parse_shadow_layers, parse_shadow_layers_with_ctx,
     parse_shadow_layers_with_current, split_number_unit,
 };
-pub use serialize::{serialize_computed_value, serialize_computed_value_with_shadows};
 pub(crate) use grammar_parse::{
     contains_math_fn, fn_name_and_inner, format_trim_float, is_valid_ident, is_valid_quoted_string,
     parse_angle_deg, parse_time_ms, split_top_level_comma,
 };
+pub use serialize::{serialize_computed_value, serialize_computed_value_with_shadows};
+pub use shape_parse::{BasicShape, parse_clip_path};
 pub(crate) use shorthand::compile_shorthand;
 pub(crate) use validators::{
     COLOR_SCHEME_HAS_DARK, COLOR_SCHEME_HAS_LIGHT, parse_color_scheme_flags, validate_bg_image,
 };
 
 const INLINE_PX_HALF_SCALE: f32 = 0.5;
+const PERCENT_TO_FRACTION: f32 = 0.01;
+
+#[inline]
+fn calc_value_to_computed(
+    grammar: GrammarId,
+    cv: CalcValue,
+    ctx: &CalcContext,
+) -> Option<ComputedValue> {
+    if matches!(grammar, GrammarId::LineHeight) {
+        // CSS2 §10.8.1: percentage line-height computes to px on the specifying element so descendants inherit px.
+        let px = (cv.px + ctx.elem_font_px * cv.pct * PERCENT_TO_FRACTION).max(0.0);
+        return px.is_finite().then_some(ComputedValue::LengthPx(px));
+    }
+    if cv.is_pct_only {
+        Some(ComputedValue::Percentage(cv.pct))
+    } else if cv.pct.abs() <= f32::EPSILON {
+        Some(ComputedValue::LengthPx(cv.px))
+    } else {
+        Some(ComputedValue::LengthPct {
+            px: cv.px,
+            pct: cv.pct,
+        })
+    }
+}
 
 /// Compact runtime computed value across all 40 primitive grammars.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,6 +165,10 @@ fn parse_computed_value_with_trust(
                     return None;
                 }
                 if unit == "%" {
+                    if matches!(grammar, GrammarId::LineHeight) {
+                        let px = (ctx.elem_font_px * num * PERCENT_TO_FRACTION).max(0.0);
+                        return px.is_finite().then_some(ComputedValue::LengthPx(px));
+                    }
                     return compile::allows_percentage(grammar)
                         .then_some(ComputedValue::Percentage(num));
                 }
@@ -150,25 +182,14 @@ fn parse_computed_value_with_trust(
             if grammar_parse::contains_math_fn(v)
                 && let Some(cv) = eval_length_math(v, ctx)
             {
-                if !is_valid_length_calc_for_grammar(
-                    grammar,
-                    cv,
-                    cv.pct != 0.0 || cv.is_pct_only,
-                ) {
+                if !is_valid_length_calc_for_grammar(grammar, cv, cv.pct != 0.0 || cv.is_pct_only) {
                     return None;
                 }
-                if cv.is_pct_only {
-                    return Some(ComputedValue::Percentage(cv.pct));
-                }
-                if cv.pct.abs() <= f32::EPSILON {
-                    return Some(ComputedValue::LengthPx(cv.px));
-                }
-                return Some(ComputedValue::LengthPct {
-                    px: cv.px,
-                    pct: cv.pct,
-                });
+                return calc_value_to_computed(grammar, cv, ctx);
             }
-            if matches!(grammar, GrammarId::CornerRadius) && grammar_parse::is_valid_corner_radius(v) {
+            if matches!(grammar, GrammarId::CornerRadius)
+                && grammar_parse::is_valid_corner_radius(v)
+            {
                 let first = split_top_level_ws(v).into_iter().next()?;
                 if first == "0" {
                     return Some(ComputedValue::LengthPx(0.0));
@@ -194,16 +215,7 @@ fn parse_computed_value_with_trust(
                     ) {
                         return None;
                     }
-                    if cv.is_pct_only {
-                        return Some(ComputedValue::Percentage(cv.pct));
-                    }
-                    if cv.pct.abs() <= f32::EPSILON {
-                        return Some(ComputedValue::LengthPx(cv.px));
-                    }
-                    return Some(ComputedValue::LengthPct {
-                        px: cv.px,
-                        pct: cv.pct,
-                    });
+                    return calc_value_to_computed(grammar, cv, ctx);
                 }
             }
             if matches!(grammar, GrammarId::LengthPctList)
@@ -256,7 +268,9 @@ fn parse_computed_value_with_trust(
             }
             None
         }
-        GrammarId::Integer | GrammarId::IntegerAuto => v.parse::<i32>().ok().map(ComputedValue::Integer),
+        GrammarId::Integer | GrammarId::IntegerAuto => {
+            v.parse::<i32>().ok().map(ComputedValue::Integer)
+        }
         GrammarId::Color | GrammarId::ColorCurrent | GrammarId::Paint => {
             let c = if !v.eq_ignore_ascii_case("currentcolor") && uses_deferred_color(v) {
                 parse_css_color_with_ctx(v, color_ctx)?
@@ -264,7 +278,7 @@ fn parse_computed_value_with_trust(
                 parse_css_color(v).or_else(|| {
                     (matches!(grammar, GrammarId::Paint)
                         && (trust_extended_grammar || validators::validate_url_or_none(v)))
-                        .then_some(CssColor::CurrentColor)
+                    .then_some(CssColor::CurrentColor)
                 })?
             };
             if c == CssColor::CurrentColor
@@ -303,6 +317,14 @@ fn parse_computed_value_with_trust(
             Some(ComputedValue::InternedText(text_intern(&out)))
         }
         GrammarId::Ratio => grammar_parse::parse_ratio(v).map(|(a, b)| ComputedValue::Ratio(a, b)),
+        GrammarId::TextBoxEdge => {
+            let canon = validators::canonical_text_box_edge(v)?;
+            if canon == "auto" {
+                find_keyword(desc, "auto").map(ComputedValue::Keyword)
+            } else {
+                Some(ComputedValue::InternedText(text_intern(&canon)))
+            }
+        }
         GrammarId::ShadowList => {
             let layers = parse_shadow_layers_with_ctx(v, ctx, color_ctx)?;
             if layers.len() == 1 {
@@ -325,8 +347,7 @@ fn parse_computed_value_with_trust(
             if !trust_extended_grammar && !validators::validate_extended_grammar(desc, v) {
                 return None;
             }
-            let resolved =
-                complex_resolve::resolve_embedded_css_functions(desc, v, ctx, color_ctx);
+            let resolved = complex_resolve::resolve_embedded_css_functions(desc, v, ctx, color_ctx);
             Some(ComputedValue::InternedText(text_intern(&resolved)))
         }
     }
@@ -379,7 +400,9 @@ pub fn eval_bytecode_to_computed_with_ctx(
         ValueTag::Normal => Some(ComputedValue::Normal),
         ValueTag::InlinePxHalf => {
             let fixed = payload as i16;
-            Some(ComputedValue::LengthPx((fixed as f32) * INLINE_PX_HALF_SCALE))
+            Some(ComputedValue::LengthPx(
+                (fixed as f32) * INLINE_PX_HALF_SCALE,
+            ))
         }
         ValueTag::LengthF32 => Some(ComputedValue::LengthPx(f32::from_bits(*extra.first()?))),
         ValueTag::LengthUnit => {
@@ -387,7 +410,15 @@ pub fn eval_bytecode_to_computed_with_ctx(
             let px = resolve_rel_length_unit(num, RelLengthUnit::from_u16(payload), ctx)?;
             Some(ComputedValue::LengthPx(px))
         }
-        ValueTag::Percentage => Some(ComputedValue::Percentage(f32::from_bits(*extra.first()?))),
+        ValueTag::Percentage => {
+            let pct = f32::from_bits(*extra.first()?);
+            if matches!(GrammarId::from_u8(desc.grammar_id), GrammarId::LineHeight) {
+                let px = (ctx.elem_font_px * pct * PERCENT_TO_FRACTION).max(0.0);
+                px.is_finite().then_some(ComputedValue::LengthPx(px))
+            } else {
+                Some(ComputedValue::Percentage(pct))
+            }
+        }
         ValueTag::Number => Some(ComputedValue::Number(f32::from_bits(*extra.first()?))),
         ValueTag::Integer => Some(ComputedValue::Integer(*extra.first()? as i32)),
         ValueTag::ColorRgba => Some(ComputedValue::Color(CssColor::Rgba(Rgba8(*extra.first()?)))),
@@ -408,16 +439,7 @@ pub fn eval_bytecode_to_computed_with_ctx(
         ValueTag::LinearCalc => {
             let idx = *extra.first()?;
             let cv = decl_pool.linear_calc(idx)?.eval(ctx);
-            if cv.is_pct_only {
-                Some(ComputedValue::Percentage(cv.pct))
-            } else if cv.pct.abs() <= f32::EPSILON {
-                Some(ComputedValue::LengthPx(cv.px))
-            } else {
-                Some(ComputedValue::LengthPct {
-                    px: cv.px,
-                    pct: cv.pct,
-                })
-            }
+            calc_value_to_computed(GrammarId::from_u8(desc.grammar_id), cv, ctx)
         }
         ValueTag::RawSlice => {
             let off = *extra.first()?;

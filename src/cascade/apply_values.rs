@@ -73,7 +73,11 @@ pub(crate) fn apply_custom_var_override(
             .map(|p| p.text_id)
     };
     let fallback_unset = || {
-        if meta.is_inherited { parent_val() } else { None }
+        if meta.is_inherited {
+            parent_val()
+        } else {
+            None
+        }
     };
 
     let resolved_opt = if trimmed.eq_ignore_ascii_case("initial") {
@@ -83,22 +87,27 @@ pub(crate) fn apply_custom_var_override(
     } else if trimmed.eq_ignore_ascii_case("unset") {
         fallback_unset()
     } else if trimmed.eq_ignore_ascii_case("revert") {
-        if let Some(&(_, _, _, _, prev)) = custom_history
-            .iter()
-            .rev()
-            .find(|&&(atom, orig, _, _, _)| atom == meta.name_atom && (orig as u8) < (meta.entry.origin as u8))
+        if let Some(&(_, _, _, _, prev)) =
+            custom_history.iter().rev().find(|&&(atom, orig, _, _, _)| {
+                atom == meta.name_atom && (orig as u8) < (meta.entry.origin as u8)
+            })
         {
             prev
         } else {
             fallback_unset()
         }
     } else if trimmed.eq_ignore_ascii_case("revert-layer") {
-        if let Some(&(_, _, _, _, prev)) = custom_history.iter().rev().find(|&&(atom, orig, layer, inline, _)| {
-            atom == meta.name_atom
-                && (orig != meta.entry.origin
-                    || (!inline && meta.entry.is_inline)
-                    || (!inline && !meta.entry.is_inline && layer < meta.entry.layer_order))
-        }) {
+        if let Some(&(_, _, _, _, prev)) =
+            custom_history
+                .iter()
+                .rev()
+                .find(|&&(atom, orig, layer, inline, _)| {
+                    atom == meta.name_atom
+                        && (orig != meta.entry.origin
+                            || (!inline && meta.entry.is_inline)
+                            || (!inline && !meta.entry.is_inline && layer < meta.entry.layer_order))
+                })
+        {
             prev
         } else {
             fallback_unset()
@@ -372,7 +381,9 @@ pub(crate) fn extract_font_weight(inh: &HotInherited) -> f32 {
     };
     match inh.get_scalar(desc.bit_width as usize) {
         Some(ComputedValue::Number(w)) if w.is_finite() && w > 0.0 => w,
-        Some(ComputedValue::Keyword(kw)) if keyword_str(desc, kw) == Some("bold") => BOLD_FONT_WEIGHT,
+        Some(ComputedValue::Keyword(kw)) if keyword_str(desc, kw) == Some("bold") => {
+            BOLD_FONT_WEIGHT
+        }
         _ => DEFAULT_FONT_WEIGHT,
     }
 }
@@ -406,15 +417,14 @@ pub(crate) fn contains_cq_unit_token(s: &str) -> bool {
         {
             let rest = &b[i + 2..];
             let suffix_len = if rest.len() >= 3
-                && (((rest[0] | 32) == b'm'
-                    && (rest[1] | 32) == b'i'
-                    && (rest[2] | 32) == b'n')
-                    || ((rest[0] | 32) == b'm'
-                        && (rest[1] | 32) == b'a'
-                        && (rest[2] | 32) == b'x'))
+                && (((rest[0] | 32) == b'm' && (rest[1] | 32) == b'i' && (rest[2] | 32) == b'n')
+                    || ((rest[0] | 32) == b'm' && (rest[1] | 32) == b'a' && (rest[2] | 32) == b'x'))
             {
                 3
-            } else if matches!(rest.first().map(|c| c | 32), Some(b'w' | b'h' | b'i' | b'b')) {
+            } else if matches!(
+                rest.first().map(|c| c | 32),
+                Some(b'w' | b'h' | b'i' | b'b')
+            ) {
                 1
             } else {
                 0
@@ -487,8 +497,7 @@ pub(crate) fn apply_css_wide(
         CssWide::Initial => {
             seen[word] |= bit;
             let init_s = initial_value_str(pid);
-            if let Some(cv) = parse_computed_checked(desc, init_s, calc_ctx, color_ctx, arena)?
-            {
+            if let Some(cv) = parse_computed_checked(desc, init_s, calc_ctx, color_ctx, arena)? {
                 store_computed_into_builders(
                     scratch,
                     arena,
@@ -520,8 +529,7 @@ pub(crate) fn apply_css_wide(
                 }
             } else {
                 let init_s = initial_value_str(pid);
-                if let Some(cv) =
-                    parse_computed_checked(desc, init_s, calc_ctx, color_ctx, arena)?
+                if let Some(cv) = parse_computed_checked(desc, init_s, calc_ctx, color_ctx, arena)?
                 {
                     store_computed_into_builders(
                         scratch,

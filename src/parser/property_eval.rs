@@ -9,9 +9,9 @@ use crate::tokenizer::{
     split_top_level_ws, utf8_char_len,
 };
 use crate::values::{
-    contains_math_fn, fn_name_and_inner, format_trim_float, is_valid_ident,
-    is_valid_quoted_string, parse_angle_deg, parse_css_wide_code, parse_time_ms,
-    split_number_unit, split_top_level_comma, validate_bg_image,
+    contains_math_fn, fn_name_and_inner, format_trim_float, is_valid_ident, is_valid_quoted_string,
+    parse_angle_deg, parse_css_wide_code, parse_time_ms, split_number_unit, split_top_level_comma,
+    validate_bg_image,
 };
 
 use super::property_rule::{SyntaxComponent, SyntaxMultiplier, SyntaxType};
@@ -300,7 +300,9 @@ fn is_css_integer_tok(tok: &str) -> bool {
 }
 
 pub(super) fn uses_currentcolor_outside_literal(raw: &str) -> bool {
-    scan_unquoted_non_url(raw, |seg| contains_ascii_ci(seg.as_bytes(), b"currentcolor"))
+    scan_unquoted_non_url(raw, |seg| {
+        contains_ascii_ci(seg.as_bytes(), b"currentcolor")
+    })
 }
 
 pub(super) fn uses_light_dark_outside_literal(raw: &str) -> bool {
@@ -353,7 +355,11 @@ fn scan_unquoted_non_url(raw: &str, pred: impl Fn(&str) -> bool) -> bool {
 
 fn skip_url_call_span(raw: &str, bytes: &[u8], start: usize) -> Option<usize> {
     let left_ok = start == 0 || !is_css_ident_byte(bytes[start - 1]);
-    if !left_ok || !raw.get(start..start + 4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
+    if !left_ok
+        || !raw
+            .get(start..start + 4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("url("))
+    {
         return None;
     }
     let mut i = start + 4;
@@ -410,8 +416,8 @@ pub(super) fn has_matching_length_unit(raw: &str, pred: impl Fn(RelLengthUnit) -
             i = next_i;
             continue;
         }
-        let is_num_start = b.is_ascii_digit()
-            || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
+        let is_num_start =
+            b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit));
         if is_num_start && (i == 0 || !is_css_ident_byte(bytes[i - 1])) {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
@@ -427,14 +433,22 @@ pub(super) fn has_matching_length_unit(raw: &str, pred: impl Fn(RelLengthUnit) -
                     || (matches!(bytes.get(i + 1), Some(b'+' | b'-'))
                         && bytes.get(i + 2).is_some_and(u8::is_ascii_digit)))
             {
-                i += if matches!(bytes.get(i + 1), Some(b'+' | b'-')) { 2 } else { 1 };
+                i += if matches!(bytes.get(i + 1), Some(b'+' | b'-')) {
+                    2
+                } else {
+                    1
+                };
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
             }
             let unit_start = i;
             while i < bytes.len() && (is_css_ident_byte(bytes[i]) || bytes[i] >= 0x80) {
-                i += if bytes[i] >= 0x80 { utf8_char_len(raw, i) } else { 1 };
+                i += if bytes[i] >= 0x80 {
+                    utf8_char_len(raw, i)
+                } else {
+                    1
+                };
             }
             if unit_start < i
                 && let Some(unit_str) = raw.get(unit_start..i)
@@ -447,7 +461,11 @@ pub(super) fn has_matching_length_unit(raw: &str, pred: impl Fn(RelLengthUnit) -
         }
         if is_css_ident_byte(b) || b >= 0x80 {
             while i < bytes.len() && (is_css_ident_byte(bytes[i]) || bytes[i] >= 0x80) {
-                i += if bytes[i] >= 0x80 { utf8_char_len(raw, i) } else { 1 };
+                i += if bytes[i] >= 0x80 {
+                    utf8_char_len(raw, i)
+                } else {
+                    1
+                };
             }
             continue;
         }

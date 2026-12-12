@@ -50,8 +50,8 @@ impl Stylesheet {
                     if *allow_import && let Some(imp) = parse_import_rule(header) {
                         if let Some(ref layer_name) = imp.layer {
                             if layer_name.is_empty() {
-                                let _ = self.layer_trees[origin as usize]
-                                    .alloc_anonymous(layer_order);
+                                let _ =
+                                    self.layer_trees[origin as usize].alloc_anonymous(layer_order);
                             } else {
                                 let _ = self.layer_trees[origin as usize]
                                     .intern_path(layer_order, layer_name);
@@ -515,9 +515,7 @@ fn strip_at_kw<'a>(header: &'a str, kw: &str) -> Option<&'a str> {
     }
     match rest.as_bytes().first().copied() {
         None => Some(rest),
-        Some(b) if b.is_ascii_whitespace() || matches!(b, b'(' | b'"' | b'\'' | b':') => {
-            Some(rest)
-        }
+        Some(b) if b.is_ascii_whitespace() || matches!(b, b'(' | b'"' | b'\'' | b':') => Some(rest),
         Some(_) => None,
     }
 }
@@ -529,4 +527,3 @@ fn strip_ci_fn<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
     s.get(prefix.len()..)?.strip_suffix(')')
 }
-

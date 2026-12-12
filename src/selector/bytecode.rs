@@ -1,4 +1,5 @@
 use crate::hash_index::{BucketIndex, hash_bytes};
+use crate::mem_report::vec_bytes;
 
 /// Layer order reserved for unlayered declarations within an origin (`13` bits max).
 pub const UNLAYERED_LAYER: u16 = 0x1FFF;
@@ -17,9 +18,21 @@ pub enum CascadeOrigin {
 /// Packs `(a_id, b_class, c_type)` specificity into 24 bits.
 #[inline(always)]
 pub const fn pack_specificity(id: u32, class: u32, typ: u32) -> u32 {
-    let a = if id > SPEC_COMPONENT_MAX { SPEC_COMPONENT_MAX } else { id };
-    let b = if class > SPEC_COMPONENT_MAX { SPEC_COMPONENT_MAX } else { class };
-    let c = if typ > SPEC_COMPONENT_MAX { SPEC_COMPONENT_MAX } else { typ };
+    let a = if id > SPEC_COMPONENT_MAX {
+        SPEC_COMPONENT_MAX
+    } else {
+        id
+    };
+    let b = if class > SPEC_COMPONENT_MAX {
+        SPEC_COMPONENT_MAX
+    } else {
+        class
+    };
+    let c = if typ > SPEC_COMPONENT_MAX {
+        SPEC_COMPONENT_MAX
+    } else {
+        typ
+    };
     (a << 16) | (b << 8) | c
 }
 
@@ -34,7 +47,11 @@ pub const fn pack_cascade_key_with_origin(
 ) -> u64 {
     let imp_bit = if important { 1u64 } else { 0u64 };
     let raw_origin = origin as u64;
-    let eff_origin = if important { 3u64 - raw_origin } else { raw_origin };
+    let eff_origin = if important {
+        3u64 - raw_origin
+    } else {
+        raw_origin
+    };
     let layer = (layer_order & UNLAYERED_LAYER) as u64;
     let eff_layer = if important {
         (UNLAYERED_LAYER as u64) - layer
@@ -54,7 +71,13 @@ pub const fn pack_cascade_key(
     specificity: u32,
     source_order: u32,
 ) -> u64 {
-    pack_cascade_key_with_origin(important, CascadeOrigin::Author, layer_order, specificity, source_order)
+    pack_cascade_key_with_origin(
+        important,
+        CascadeOrigin::Author,
+        layer_order,
+        specificity,
+        source_order,
+    )
 }
 
 /// Number of generated pseudo-element slots tracked in [`StyleArena`] and [`Stylesheet`].
@@ -179,6 +202,7 @@ pub(crate) enum OpTag {
     Scope = 27,
     Unsupported = 28,
     HostFn = 29,
+    NthChildOf = 30,
 }
 
 impl OpTag {
@@ -214,6 +238,7 @@ impl OpTag {
             26 => Self::Not,
             27 => Self::Scope,
             29 => Self::HostFn,
+            30 => Self::NthChildOf,
             _ => Self::Unsupported,
         }
     }
@@ -221,6 +246,7 @@ impl OpTag {
     #[inline(always)]
     pub(crate) const fn word_len(self) -> usize {
         match self {
+            Self::NthChildOf => 4,
             Self::Attr | Self::NthChild | Self::NthOfType => 3,
             Self::Tag
             | Self::Id
@@ -258,8 +284,22 @@ pub enum SimpleOp<'a> {
     FirstOfType,
     LastOfType,
     OnlyOfType,
-    NthChild { a: i32, b: i32, from_end: bool },
-    NthOfType { a: i32, b: i32, from_end: bool },
+    NthChild {
+        a: i32,
+        b: i32,
+        from_end: bool,
+    },
+    NthChildOf {
+        a: i32,
+        b: i32,
+        from_end: bool,
+        list: &'a [Selector],
+    },
+    NthOfType {
+        a: i32,
+        b: i32,
+        from_end: bool,
+    },
     Lang(&'a str),
     Dir(bool),
     Enabled,
@@ -372,6 +412,16 @@ impl SelectorPool {
     }
 
     #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        vec_bytes(&self.words)
+            .saturating_add(vec_bytes(&self.strings))
+            .saturating_add(vec_bytes(&self.str_spans))
+            .saturating_add(self.str_index.heap_bytes())
+            .saturating_add(vec_bytes(&self.sub_selectors))
+            .saturating_add(vec_bytes(&self.sub_lists))
+    }
+
+    #[inline]
     pub fn iter_compounds<'a>(&'a self, sel: &Selector) -> CompoundIter<'a> {
         CompoundIter {
             pool: self,
@@ -381,7 +431,11 @@ impl SelectorPool {
     }
 
     #[inline]
-    pub(crate) fn decode_op<'a>(&'a self, words: &[u32], pos: usize) -> Option<(SimpleOp<'a>, usize)> {
+    pub(crate) fn decode_op<'a>(
+        &'a self,
+        words: &[u32],
+        pos: usize,
+    ) -> Option<(SimpleOp<'a>, usize)> {
         let hdr = *words.get(pos)?;
         let tag = OpTag::from_u8((hdr & 0xFF) as u8);
         let flags = ((hdr >> 8) & 0xFF) as u8;
@@ -414,6 +468,12 @@ impl SelectorPool {
                 a: words[pos + 1] as i32,
                 b: words[pos + 2] as i32,
                 from_end: flags != 0,
+            },
+            OpTag::NthChildOf => SimpleOp::NthChildOf {
+                a: words[pos + 1] as i32,
+                b: words[pos + 2] as i32,
+                from_end: flags != 0,
+                list: self.sub_list(words[pos + 3]),
             },
             OpTag::NthOfType => SimpleOp::NthOfType {
                 a: words[pos + 1] as i32,
@@ -460,7 +520,11 @@ pub struct CompoundView<'a> {
 impl<'a> CompoundView<'a> {
     #[inline]
     pub fn iter_parts(self) -> PartsIter<'a> {
-        PartsIter { pool: self.pool, words: self.parts_words, pos: 0 }
+        PartsIter {
+            pool: self.pool,
+            words: self.parts_words,
+            pos: 0,
+        }
     }
 }
 

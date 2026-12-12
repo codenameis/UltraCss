@@ -169,11 +169,18 @@ fn parse_circle_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
     let at_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("at"));
     let (rad_slice, center) = match at_pos {
         Some(idx) => (&parts[..idx], parse_center_xy(&parts[idx + 1..], ctx)?),
-        None => (parts.as_slice(), (default_box_center(), default_box_center())),
+        None => (
+            parts.as_slice(),
+            (default_box_center(), default_box_center()),
+        ),
     };
     let radius = match rad_slice {
         [] => None,
-        [r] if r.eq_ignore_ascii_case("closest-side") || r.eq_ignore_ascii_case("farthest-side") => None,
+        [r] if r.eq_ignore_ascii_case("closest-side")
+            || r.eq_ignore_ascii_case("farthest-side") =>
+        {
+            None
+        }
         [r] => Some(parse_len_pct(r, ctx).filter(|&v| is_non_neg_shape_len(v))?),
         _ => return None,
     };
@@ -189,17 +196,24 @@ fn parse_ellipse_shape(inner: &str, ctx: &CalcContext) -> Option<BasicShape> {
     let at_pos = parts.iter().position(|p| p.eq_ignore_ascii_case("at"));
     let (rad_slice, center) = match at_pos {
         Some(idx) => (&parts[..idx], parse_center_xy(&parts[idx + 1..], ctx)?),
-        None => (parts.as_slice(), (default_box_center(), default_box_center())),
+        None => (
+            parts.as_slice(),
+            (default_box_center(), default_box_center()),
+        ),
     };
     let (rx, ry) = match rad_slice {
         [] => (None, None),
         [a, b] => {
-            let rx_v = if a.eq_ignore_ascii_case("closest-side") || a.eq_ignore_ascii_case("farthest-side") {
+            let rx_v = if a.eq_ignore_ascii_case("closest-side")
+                || a.eq_ignore_ascii_case("farthest-side")
+            {
                 None
             } else {
                 Some(parse_len_pct(a, ctx).filter(|&v| is_non_neg_shape_len(v))?)
             };
-            let ry_v = if b.eq_ignore_ascii_case("closest-side") || b.eq_ignore_ascii_case("farthest-side") {
+            let ry_v = if b.eq_ignore_ascii_case("closest-side")
+                || b.eq_ignore_ascii_case("farthest-side")
+            {
                 None
             } else {
                 Some(parse_len_pct(b, ctx).filter(|&v| is_non_neg_shape_len(v))?)
@@ -240,7 +254,10 @@ fn classify_shape_pos(t: &str, ctx: &CalcContext) -> Option<ShapePosTok> {
 
 fn offset_from_far_edge(off: CssLengthPct) -> CssLengthPct {
     match off {
-        CssLengthPct::Px(px) => CssLengthPct::Calc { px: -px, pct: 100.0 },
+        CssLengthPct::Px(px) => CssLengthPct::Calc {
+            px: -px,
+            pct: 100.0,
+        },
         CssLengthPct::Pct(pct) => CssLengthPct::Pct(100.0 - pct),
         CssLengthPct::Calc { px, pct } => CssLengthPct::Calc {
             px: -px,
@@ -264,30 +281,28 @@ fn parse_center_xy(tokens: &[&str], ctx: &CalcContext) -> Option<(CssLengthPct, 
             let a = classify_shape_pos(tokens[0], ctx)?;
             let b = classify_shape_pos(tokens[1], ctx)?;
             let x = match (a, b) {
-                (ShapePosTok::Left, _) | (_, ShapePosTok::Left)
-                    if !matches!(
-                        (a, b),
-                        (ShapePosTok::Len(_), _)
-                            | (_, ShapePosTok::Len(_))
-                            | (ShapePosTok::Left, ShapePosTok::Left)
-                            | (ShapePosTok::Left, ShapePosTok::Right)
-                            | (ShapePosTok::Right, ShapePosTok::Left)
-                    ) =>
-                {
-                    CssLengthPct::Pct(0.0)
-                }
-                (ShapePosTok::Right, _) | (_, ShapePosTok::Right)
-                    if !matches!(
-                        (a, b),
-                        (ShapePosTok::Len(_), _)
-                            | (_, ShapePosTok::Len(_))
-                            | (ShapePosTok::Right, ShapePosTok::Right)
-                            | (ShapePosTok::Left, ShapePosTok::Right)
-                            | (ShapePosTok::Right, ShapePosTok::Left)
-                    ) =>
-                {
-                    CssLengthPct::Pct(100.0)
-                }
+                (
+                    ShapePosTok::Left,
+                    ShapePosTok::Top
+                    | ShapePosTok::Bottom
+                    | ShapePosTok::Center
+                    | ShapePosTok::Len(_),
+                )
+                | (
+                    ShapePosTok::Top | ShapePosTok::Bottom | ShapePosTok::Center,
+                    ShapePosTok::Left,
+                ) => CssLengthPct::Pct(0.0),
+                (
+                    ShapePosTok::Right,
+                    ShapePosTok::Top
+                    | ShapePosTok::Bottom
+                    | ShapePosTok::Center
+                    | ShapePosTok::Len(_),
+                )
+                | (
+                    ShapePosTok::Top | ShapePosTok::Bottom | ShapePosTok::Center,
+                    ShapePosTok::Right,
+                ) => CssLengthPct::Pct(100.0),
                 (
                     ShapePosTok::Center,
                     ShapePosTok::Center
@@ -306,7 +321,10 @@ fn parse_center_xy(tokens: &[&str], ctx: &CalcContext) -> Option<(CssLengthPct, 
                 _ => return None,
             };
             let y = match (a, b) {
-                (ShapePosTok::Top, ShapePosTok::Left | ShapePosTok::Right | ShapePosTok::Center)
+                (
+                    ShapePosTok::Top,
+                    ShapePosTok::Left | ShapePosTok::Right | ShapePosTok::Center,
+                )
                 | (
                     ShapePosTok::Left
                     | ShapePosTok::Right
